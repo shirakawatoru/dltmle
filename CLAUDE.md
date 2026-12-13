@@ -15,8 +15,11 @@ pip install -e .           # Install package in editable mode
 ## Running Tests
 
 ```bash
-# Unit + integration tests (pytest)
+# Unit + integration tests (pytest; ~2 min on CPU)
 uv run pytest tests/ -v
+
+# Include the slow repeated-simulation coverage tests
+uv run pytest tests/ --runslow
 
 # Run a single test file
 uv run pytest tests/test_ral.py -v
@@ -53,6 +56,8 @@ Longitudinal panel data with absorbing events:
 - `A` — treatment class codes `(n, tau, 1)` float, values in {0..J-1} (binary = J=2)
 - `C` — censoring category `(n, tau, 1)` in {0..K-1}, 0 = not censored (absorbing; binary = K=2)
 - `Y` — binary outcome `(n, tau, 1)` (absorbing)
+- `_as_panel` raises if `Y` or `1(C>0)` is not non-decreasing in t, or if `Y=1` on/after the censoring row
+- All risk sets use `dltmle/model/masks.py` (cummax-based): Q loss, g loss, targeting, boundaries, diagnostics
 - `a` — counterfactual regime passed to `fit()`; resolved to `gstar` `(n, tau, J)` = g*(A_t=j | history)
 - Within-interval order: `L_t → A_t → C_t → Y_t` (`censoring_timing="after_treatment"`) or `L_t → C_t → A_t → Y_t` (`"before_treatment"`, stremr)
 
@@ -69,12 +74,11 @@ Longitudinal panel data with absorbing events:
 
 **`q_model.py`** — `QModel`: own HTT instance, FiLM critic + EMA target network (`film_target`, `q_target`). `forward(W, L, A) -> (logit_Q, logit_V_cls (B,T,J))`. Call `update_ema()` each training step.
 
-**`linear.py`** — `LinearGModel`, `LinearQModel`: pooled (multinomial) logistic regression baselines (no transformer)
+**`linear.py`** — `LinearGModel`, `LinearQModel`: pooled (multinomial) logistic regression baselines (no transformer). Fitted to the MLE (no SGD): `LinearGModel.fit_mle` (Newton / IRLS, `glm.py`), `LinearQModel.fit_fqi` (fitted-Q iteration, exact Newton per iteration; Q has time indicators)
 
 **`dltmle.py`** — `DeepLTMLE(nn.Module)`: composes `GModel` + `QModel`, no Lightning. Key methods:
-- `forward(batch)` — batch keys `W, L, A, C, Y, gstar`; produces `{Q, Q_star, V, V_star, p_A, p_C, g, IC, IC_tail, logit_Q_raw, logit_V_cls}`
+- `forward(batch)` — batch keys `W, L, A, C, Y, gstar`; produces `{Q, Q_star, V, V_star, p_A, p_C, g, IC, IC_tail, logit_Q_raw, logit_V_cls, logit_Q_critic}`. **`logit_Q_raw` = `logit_V_cls` at the observed A (target head)** so Q and V in targeting / IC are the same function; the critic output is diagnostic only
 - `from_models(g_model, q_model, tau)` — wrap trained (e.g. linear or shared) G / Q models
-- `loss(S_hat, S)` — returns dict of named losses; use `loss["G"]` and `loss["Q"]` for separate backward passes
 - `solve_canonical_gradient_common_eps(loader, device)` — post-training TMLE debiasing
 - `get_estimates_from_prediction(preds)` — extracts `(est, se, ic)` from predict loop output
 
@@ -103,7 +107,9 @@ opt_q.zero_grad(); loss_q.backward(); opt_q.step()
 model.q_model.update_ema()
 ```
 
-`run_estimation()` trains one G model (jointly with the first job's Q) and one Q model per (intervention, eval time) job. `BatchLoader` replaces `DataLoader` with identical RNG consumption.
+`run_estimation()` trains one G model (jointly with the first job's Q) and one Q model per (intervention, eval time) job. `BatchLoader` replaces `DataLoader` with identical RNG consumption. The linear estimator skips `_train_loop` and uses the MLE fits.
+
+Per-job diagnostics: `targeting` (eps, PnIC/se, `critic_target_gap`), `weights` (weights at end of follow-up, `per_time` n_entering / n_following / regime probability Σg*g quantiles / ESS, `unidentified_time_indices` → psi/SE NaN), `ema` (steps vs EMA time constant; warns if steps < 5/(1-ema_decay)). Propensity diagnostics include head scores and decile calibration.
 
 ### Hyperparameters
 
@@ -116,8 +122,10 @@ New hparam names (changed from v0.0.12):
 
 Unchanged: `num_layers`, `nhead`, `dropout`, `learning_rate`, `alpha`, `beta`, `ema_decay`, `max_epochs`, `batch_size`.
 
-Added: `max_weight` (clip of cumulative IPW weight, default 100), `init_bias` (init g heads at marginal log-odds; default False in `fit()`, True in `estimate*()`).
+Added: `max_weight` (clip of cumulative IPW weight, default 100), `init_bias` (init g heads at marginal log-odds; default False in `fit()`, True in `estimate*()` for the deep estimator).
+
+Linear hparams: `newton_max_iter`, `newton_tol`, `fqi_max_iter`, `fqi_tol`, `max_weight`, `batch_size` (prediction only); SGD-era keys are ignored.
 
 ### Inference (`dltmle/ral.py`)
 
-`RALEstimate` wraps `(est, ic)`. Supports delta-method arithmetic (`+`, `-`, `*`, `/`) for ATE, risk ratio, odds ratio. `se = sqrt(mean(ic²) / n)`.
+`RALEstimate` wraps `(est, ic)`. Supports delta-method arithmetic (`+`, `-`, `*`, `/`, also with numpy scalars) for ATE, risk ratio, odds ratio (`c - X` has IC `-IC_X`). `se = sqrt(mean(ic²) / n)`.
