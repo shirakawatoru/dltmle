@@ -19,6 +19,13 @@ def _with_intercept(X):
     return np.concatenate([np.ones((X.shape[0], 1)), X], axis=1)
 
 
+def _t64(x):
+    """float64 CPU tensor copy of an array or tensor."""
+    if isinstance(x, torch.Tensor):
+        return x.detach().to("cpu", torch.float64).clone()
+    return torch.tensor(np.array(x, float), dtype=torch.float64)
+
+
 def _np(x):
     return x.detach().double().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x, float)
 
@@ -96,8 +103,8 @@ class LinearGModel(nn.Module):
         """Fit g^A and g^C to the MLE on the at-risk person-time (same risk
         sets as the deep model's likelihood).  Arrays: W (n, p), L (n, tau,
         q), A / C / Y (n, tau, 1).  Returns and stores ``fit_info``."""
-        W, L, A = (torch.tensor(np.array(x, float), dtype=torch.float64) for x in (W, L, A))
-        C_, Y_ = np.asarray(C, float)[..., 0], np.asarray(Y, float)[..., 0]
+        W, L, A = (_t64(x) for x in (W, L, A))
+        C_, Y_ = _np(C)[..., 0], _np(Y)[..., 0]
         A_i = A[..., 0].long().numpy()
         C_i = C_.astype(int)
         risk = (masks.no_event_before(Y_) * masks.uncens_before(C_)) > 0
@@ -222,10 +229,10 @@ class LinearQModel(nn.Module):
         risk set as the deep Q loss).  Each iteration solves the pooled
         weighted logistic regression exactly (Newton).  Returns ``fit_info``.
         """
-        W, L, A = (torch.tensor(np.array(x, float), dtype=torch.float64) for x in (W, L, A))
+        W, L, A = (_t64(x) for x in (W, L, A))
         gs = _np(gstar)
-        Y_ = masks.ever(np.asarray(Y, float)[..., 0])
-        C_ = np.asarray(C, float)[..., 0]
+        Y_ = masks.ever(_np(Y)[..., 0])
+        C_ = _np(C)[..., 0]
         n, tau = Y_.shape
         J = self.n_treatment
         rows = (masks.no_event_before(Y_) * masks.uncens_through(C_)) > 0
