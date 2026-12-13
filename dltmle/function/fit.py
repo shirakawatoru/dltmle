@@ -1,5 +1,6 @@
 import os
 import datetime
+import warnings
 
 import torch
 import torch.nn as nn
@@ -413,9 +414,33 @@ def _n_classes(x, given, name):
     return given
 
 
+# hparam names used before v0.1 (Lightning implementation); no longer read
+_LEGACY_HPARAMS = {
+    "dim_emb": "dim_model", "dim_emb_time": "dim_model",
+    "dim_emb_type": "dim_model", "hidden_size": "dim_feedforward",
+}
+
+
+def _warn_unknown_hparams(keys, stacklevel=3):
+    """Warn about deep-estimator hparam keys that are not used (they would
+    otherwise be silently ignored and the defaults used instead)."""
+    unknown = [k for k in keys
+               if k not in DEFAULT_HPARAMS and k not in ("n_treatment", "n_censoring")]
+    if not unknown:
+        return
+    hints = [f"{k} -> {_LEGACY_HPARAMS[k]}" for k in unknown if k in _LEGACY_HPARAMS]
+    msg = f"unknown hparams ignored: {sorted(unknown)}"
+    if hints:
+        msg += f" (renamed: {', '.join(hints)})"
+    msg += f"; known: {sorted(DEFAULT_HPARAMS)}"
+    warnings.warn(msg, UserWarning, stacklevel=stacklevel)
+
+
 def _resolve_hparams(hparams, estimator):
     if estimator not in ESTIMATORS:
         raise ValueError(f"estimator must be one of {ESTIMATORS}, got {estimator!r}")
+    if estimator == "dltmle":
+        _warn_unknown_hparams(dict(hparams or {}), stacklevel=4)
     base = DEFAULT_HPARAMS if estimator == "dltmle" else DEFAULT_LINEAR_HPARAMS
     out = dict(base)
     out.update(dict(hparams or {}))

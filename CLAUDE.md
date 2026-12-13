@@ -4,13 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Development Setup
 
-Uses [uv](https://github.com/astral-sh/uv) for dependency management.
+Packaging is `pyproject.toml` only (setuptools>=77 backend; no setup.py / requirements.txt).
+Users install with pip; developers use [uv](https://github.com/astral-sh/uv) with `uv.lock`.
 
 ```bash
-uv sync                    # Install all dependencies
-uv add --dev pytest        # Install test dependencies
-pip install -e .           # Install package in editable mode
+uv sync                    # .venv with dltmle (editable) + dev group (pytest, pyarrow)
+uv lock                    # after editing dependencies in pyproject.toml; commit uv.lock
+pip install -e ".[parquet,test]"   # pip-only equivalent (unpinned)
 ```
+
+Dependency lower bounds (Python >=3.10, numpy>=1.23, pandas>=1.5, scipy>=1.9,
+torch>=2.0, optuna>=3.1, tqdm>=4.64, pyarrow>=10) are the oldest versions the
+test suite has been run against — re-test in a throwaway venv before raising or
+lowering them. No upper bounds. Extras: `parquet` (pyarrow), `test` (pytest).
 
 ## Running Tests
 
