@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Development Setup
 
-Packaging is `pyproject.toml` only (setuptools backend; no setup.py / requirements.txt).
+Packaging is `pyproject.toml` only (setuptools>=77 backend; no setup.py / requirements.txt).
 Users install with pip; developers use [uv](https://github.com/astral-sh/uv) with `uv.lock`.
 
 ```bash

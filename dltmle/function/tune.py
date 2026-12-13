@@ -12,7 +12,7 @@ import optuna
 from ..model.dltmle import DeepLTMLE
 from ..utils import seed_everything, get_torch_device, get_cosine_schedule_with_warmup
 from ..model.categorical import mix_logits, check_censoring_timing
-from .fit import _g_loss, _q_loss, _as_panel, _n_classes
+from .fit import _g_loss, _q_loss, _as_panel, _n_classes, _warn_unknown_hparams
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +108,7 @@ def tune(
     dict  Best hyperparameter values.
     """
     check_censoring_timing(censoring_timing)
+    _warn_unknown_hparams(hparam_candidates, stacklevel=3)
     seed_everything(rng_seed)
     device = get_torch_device()
 

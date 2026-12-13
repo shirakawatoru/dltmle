@@ -74,40 +74,83 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 If you encounter any bugs or have any specific feature requests, please [file an issue](https://github.com/shirakawatoru/dltmle/issues).
 
 
-## Example
+## Quick start
+
+`dltmle.estimate` takes panel arrays and one or more interventions and returns a
+`DLTMLEResult` with psi(t) = P(Y_t = 1) under each intervention, its SE / CI and
+the influence curve per subject.
 
 ```python
 import dltmle
 import numpy as np
 
-W, L, A, C, Y = dltmle.example_dgp(np.random.default_rng(0), 1000, 10)
+# W (n, p_W), L (n, tau, p_L), A / C / Y (n, tau, 1); binary treatment here
+W, L, A, C, Y = dltmle.example_dgp(np.random.default_rng(0), 1000, 5)
 
-hparams_candidates = {
-    'dim_emb': [8, 16],
-    'dim_emb_time': [4, 8],
-    'dim_emb_type': [4, 8],
-    'hidden_size': [8, 16, 32],
-    'num_layers': [1, 2, 4],
-    'nhead': [2, 4],
-    'dropout': [0, 0.1, 0.2],
-    'learning_rate': [1e-3, 5e-4, 1e-4, 5e-5],
-    'alpha': [0.05, 0.1, 0.5, 1],
-    'beta': [0.05, 0.1, 0.5, 1],
-    'ema_decay': [0.9, 0.95, 0.99],
-    'max_epochs': [100],
-    'batch_size': [64],
+hparams = {               # unspecified keys use dltmle.DEFAULT_HPARAMS
+    "dim_model": 16,      # transformer width
+    "num_layers": 1,
+    "nhead": 2,
+    "dropout": 0.0,
+    "learning_rate": 1e-3,
+    "max_epochs": 20,
+    "batch_size": 128,
 }
 
-hparams = dltmle.tune(0, hparams_candidates, W, L, A, C, Y)
+res = dltmle.estimate(
+    W, L, A, C, Y,
+    intervention={"a0": 0, "a1": 1},   # always untreated / always treated
+    hparams=hparams, seed=0, device="cpu",
+)
+print(res)                             # psi, SE, 95% CI per intervention
+print(res.contrasts("a0"))             # risk difference and ratio vs. a0
 
-psi_0 = dltmle.fit(0, hparams, W, L, A, C, Y, np.zeros_like(A))
-psi_1 = dltmle.fit(0, hparams, W, L, A, C, Y, np.ones_like(A))
+ate = res.ral("a1") - res.ral("a0")    # delta-method arithmetic on RALEstimate
+print("ATE (risk difference)", ate)
+```
 
-print('mean counterfactual outcome under a = 0', psi_0)
-print('mean counterfactual outcome under a = 1', psi_1)
-print('ATE (risk difference)', psi_1 - psi_0)
-print('risk ratio', psi_1 / psi_0)
-print('odds ratio', (psi_1 / (1 - psi_1)) / (psi_0 / (1 - psi_0)))
+- `estimator="linear"` fits a pooled logistic-regression LTMLE instead of the transformer
+  (fast; useful as a baseline).
+- Deep-model hyperparameters (defaults in `dltmle.DEFAULT_HPARAMS`): `dim_model`,
+  `num_layers`, `nhead`, `dim_feedforward` (default 4 × `dim_model`), `dropout`,
+  `learning_rate`, `alpha` / `beta` (weights of the g^A / g^C losses), `ema_decay`
+  (target-Q network), `max_epochs`, `batch_size`, `warmup_ratio`, `max_weight`
+  (clip of the cumulative IPW weight), `init_bias`. Unknown keys are ignored with a
+  warning; the pre-0.1 names `dim_emb`, `dim_emb_time`, `dim_emb_type` and
+  `hidden_size` were replaced by `dim_model` and `dim_feedforward`.
+
+### Hyperparameter search
+
+`dltmle.tune` runs an Optuna search over candidate values and returns the best
+combination, which can be passed to `estimate`. The candidates must include
+`learning_rate`, `max_epochs` and `batch_size`; use more trials (default 100) and
+epochs in practice.
+
+```python
+candidates = {
+    "dim_model": [16, 32],
+    "num_layers": [1, 2],
+    "nhead": [2, 4],
+    "dropout": [0.0, 0.1],
+    "learning_rate": [1e-3, 5e-4],
+    "ema_decay": [0.95, 0.99],
+    "max_epochs": [10],
+    "batch_size": [128],
+}
+best = dltmle.tune(0, candidates, W, L, A, C, Y, n_trials=4, log_hparams=False)
+res = dltmle.estimate(W, L, A, C, Y, intervention={"a0": 0, "a1": 1},
+                      hparams=best, seed=0, device="cpu")
+```
+
+### Legacy API
+
+`dltmle.fit(rng_seed, hparams, W, L, A, C, Y, a)` (and `fit_linear`) from earlier
+versions still work and return one `RALEstimate` per intervention:
+
+```python
+psi_0 = dltmle.fit(0, hparams, W, L, A, C, Y, np.zeros_like(A), device="cpu", verbose=False)
+psi_1 = dltmle.fit(0, hparams, W, L, A, C, Y, np.ones_like(A), device="cpu", verbose=False)
+print("ATE", psi_1 - psi_0, "risk ratio", psi_1 / psi_0)
 ```
 
 ## Categorical treatment / censoring and the long-format API
