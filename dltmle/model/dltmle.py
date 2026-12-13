@@ -1,402 +1,358 @@
 import torch
 import torch.nn as nn
-import lightning.pytorch as L
-
 import numpy as np
-from scipy.special import logit, expit
+from scipy.special import expit
 
-from ..utils import SinusoidalEncoder, solve_one_dimensional_submodel
+from ..utils import solve_one_dimensional_submodel_offset
+from .categorical import mix_logits, mix_prob_np
+from .g_model import GModel
+from .q_model import QModel
+from . import masks
 
-from functools import cache
 
-@cache
-def _get_attention_mask(tau, device):
-    # input nodes = [W[0:1], L[0:tau], A[0:tau], C[0:tau], Y[0:tau]]
-    # DGP at t: L[t] > A[t]
-        
-    num_node_types = 4
+class DeepLTMLE(nn.Module):
+    """Deep Longitudinal Targeted Minimum Loss-based Estimator.
 
-    I = torch.triu(torch.full((tau, tau), True), diagonal=1) # attention < t
-    J = torch.triu(torch.full((tau, tau), True), diagonal=0) # attention <= t
+    Composes a :class:`GModel` (propensity) and a :class:`QModel`
+    (Q-function) that share no parameters.  Training is handled
+    externally in :mod:`dltmle.function.fit` (``_g_loss`` / ``_q_loss``);
+    this class provides ``forward``, canonical-gradient debiasing, and
+    prediction helpers.
 
-    # [0, 1, 1, 1, 1]
-    # [0, I, J, J, J]
-    # [0, I, I, J, J]
-    # [0, I, I, I, J]
-    # [0, I, I, I, I]
+    Batches are dicts with keys ``W, L, A, C, Y, gstar``:
 
-    mask = torch.full((tau * num_node_types + 1, tau * num_node_types + 1), True)
-    mask[:, 0] = False
+    * ``A`` (B, T, 1): treatment class index in ``0..J-1``
+    * ``C`` (B, T, 1): censoring category in ``0..K-1`` (0 = not censored)
+    * ``Y`` (B, T, 1): binary absorbing outcome
+    * ``gstar`` (B, T, J): intervention probabilities ``g*(a | history)``
+      (one-hot for static / deterministic dynamic regimes).
 
-    for i in range(num_node_types):
-        for j in range(num_node_types):
-            mask[(i*tau+1):((i+1)*tau+1), (j*tau+1):((j+1)*tau+1)] = I if i >= j else J
-    
-    return mask.to(device)
+    Under the intervention every censoring category is eliminated, so the
+    censoring part of the clever covariate is ``1(C_t = 0) / P(C_t = 0 | .)``.
 
-class DeepLTMLE(L.LightningModule):
-    def __init__(self,
-                 dim_static,
-                 dim_dynamic,
-                 tau,
-                 dim_emb=16,
-                 dim_emb_time=8,
-                 dim_emb_type=8,
-                 hidden_size=32,
-                 num_layers=2,
-                 nhead=8,
-                 dropout=0.1,
-                 learning_rate=1e-3,
-                 alpha = 1,
-                 beta = 1,
-                 **kwargs):
+    Parameters
+    ----------
+    dim_static : int
+    dim_dynamic : int
+    tau : int
+    dim_model : int
+    num_layers : int
+    nhead : int
+    dim_feedforward : int or None
+    dropout : float
+    alpha : float
+        Weight on G_a loss.
+    beta : float
+        Weight on G_c loss.
+    ema_decay : float
+    n_treatment : int
+        Number of treatment classes J (2 = binary).
+    n_censoring : int
+        Number of censoring categories K incl. "not censored" (2 = binary).
+    max_weight : float
+        Upper clip of the cumulative inverse-probability weight. Default 100.
+    censoring_timing : {"after_treatment", "before_treatment"}
+        Within-interval order of A_t and C_t (see :class:`GModel`).
+    **kwargs :
+        Absorbs unused hparam keys (e.g. learning_rate, batch_size).
+    """
+
+    def __init__(
+        self,
+        dim_static: int,
+        dim_dynamic: int,
+        tau: int,
+        dim_model: int = 32,
+        num_layers: int = 2,
+        nhead: int = 4,
+        dim_feedforward: int = None,
+        dropout: float = 0.1,
+        alpha: float = 1.0,
+        beta: float = 1.0,
+        ema_decay: float = 0.99,
+        n_treatment: int = 2,
+        n_censoring: int = 2,
+        max_weight: float = 100.0,
+        censoring_timing: str = "after_treatment",
+        **_,
+    ):
         super().__init__()
-
         self.tau = tau
-
-        self.hidden_size = hidden_size
-        self.learning_rate = learning_rate
         self.alpha = alpha
         self.beta = beta
+        self.max_weight = max_weight
 
-        self.dim_input_L = dim_static + dim_dynamic
-
-        # embeddings
-        self.emb_W = nn.Linear(dim_static, dim_emb)
-        self.emb_L = nn.Linear(dim_dynamic, dim_emb)
-        self.emb_A = nn.Linear(1, dim_emb)
-        self.emb_C = nn.Linear(1, dim_emb)
-        self.emb_Y = nn.Linear(1, dim_emb)
-
-        # temporal embeddings
-        self.emb_time = nn.Sequential(
-            SinusoidalEncoder(dim=dim_emb_time),
-            nn.Linear(dim_emb_time, dim_emb_time)
+        self.g_model = GModel(
+            dim_static, dim_dynamic, tau,
+            dim_model, nhead, num_layers, dim_feedforward, dropout,
+            n_treatment=n_treatment, n_censoring=n_censoring,
+            censoring_timing=censoring_timing,
         )
-
-        # type embeddings
-        self.emb_type = nn.Parameter(torch.randn(5, dim_emb_type), requires_grad=True)
-
-        # transformer encoder
-        d_model = dim_emb + dim_emb_time + dim_emb_type
-        self.transformer_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=hidden_size,
-            dropout=dropout,
-            activation='relu',
-            batch_first=True,
+        self.q_model = QModel(
+            dim_static, dim_dynamic, tau,
+            dim_model, nhead, num_layers, dim_feedforward, dropout,
+            n_treatment=n_treatment, ema_decay=ema_decay,
         )
-        self.transformer = nn.TransformerEncoder(self.transformer_layer, num_layers=num_layers)
+        self.eps = nn.Parameter(torch.zeros(tau), requires_grad=False)
 
-        self.logit_Q = nn.Linear(d_model, 1)
-        self.G_a = nn.Sequential(nn.Linear(d_model, 1), nn.Sigmoid())
-        self.G_c = nn.Sequential(nn.Linear(d_model, 1), nn.Sigmoid())
+    @classmethod
+    def from_models(cls, g_model: nn.Module, q_model: nn.Module, tau: int,
+                    alpha: float = 1.0, beta: float = 1.0,
+                    max_weight: float = 100.0) -> "DeepLTMLE":
+        """Wrap already-trained G / Q models (e.g. linear baselines, or a
+        G model shared across horizons) for targeting and estimation."""
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        self.tau = tau
+        self.alpha = alpha
+        self.beta = beta
+        self.max_weight = max_weight
+        self.g_model = g_model
+        self.q_model = q_model
+        self.eps = nn.Parameter(torch.zeros(tau), requires_grad=False)
+        return self
 
-        self.eps = nn.Parameter(torch.zeros(tau, requires_grad=False))
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
 
-    def forward(self, batch):
-        W, L, A, C, Y, a = batch["W"], batch["L"], batch["A"], batch["C"], batch["Y"], batch["a"]
-        
+    def forward(self, batch: dict) -> dict:
+        W, L, A, C, Y, gstar = (
+            batch["W"], batch["L"], batch["A"],
+            batch["C"], batch["Y"], batch["gstar"],
+        )
         batch_size, tau = L.shape[0], L.shape[1]
 
-        c = torch.zeros_like(C)
+        p_A, p_C = self.g_model(W, L, A)
 
-        # embeddings
-        # shape (batch_size, tau, dim_emb)
-        z_W = self.emb_W(W[:,None,:])
-        z_L = self.emb_L(L)
-        z_A = self.emb_A(A)
-        z_C = self.emb_C(C)
-        z_Y = self.emb_Y(Y)
-        z_a = self.emb_A(a)
-        z_c = self.emb_C(c)
+        logit_Q_critic, logit_V_cls = self.q_model(W, L, A)
+        # Q_t(H_t, A_t) is evaluated with the *same* function as V_t (the
+        # target head ``logit_V_cls``), so that targeting solves
+        # P_n D*(Q, g) = 0 for the Q that defines psi = mean V*_0.  The
+        # critic output is kept only as a diagnostic: during training the
+        # EMA target lags the critic, and using the critic here left the
+        # residual P_n sum_t g_t (Q^critic_t - Q^target_t) as first-order bias.
+        logit_Q_raw = logit_V_cls.gather(-1, A.long())
 
-        # add time embeddings
-        # shape (batch_size, tau, dim_emb+dim_emb_time)
-        T_W = self.emb_time(torch.tensor([-1])).repeat(batch_size, 1, 1)
-        T = self.emb_time(torch.arange(tau)).repeat(batch_size, 1, 1)
+        # eps correction  (shape: 1, tau, 1)
+        eps = self.eps.view(1, tau, 1)
 
-        # add type embeddings
-        # shape (batch_size, tau, dim_emb+dim_emb_time+dim_emb_type)
-        type_W = self.emb_type[0].repeat(batch_size, 1, 1)
-        type_L = self.emb_type[1].repeat(batch_size, tau, 1)
-        type_A = self.emb_type[2].repeat(batch_size, tau, 1)
-        type_C = self.emb_type[3].repeat(batch_size, tau, 1)
-        type_Y = self.emb_type[4].repeat(batch_size, tau, 1)
+        logit_V_raw      = mix_logits(logit_V_cls, gstar)
+        logit_Q_star_raw = logit_Q_raw + eps
+        logit_V_star_raw = mix_logits(logit_V_cls + eps.detach(), gstar)
 
-        z_W = torch.cat([z_W, T_W, type_W], axis=-1)
-        z_L = torch.cat([z_L, T,   type_L], axis=-1)
-        z_A = torch.cat([z_A, T,   type_A], axis=-1)
-        z_C = torch.cat([z_C, T,   type_C], axis=-1)
-        z_Y = torch.cat([z_Y, T,   type_Y], axis=-1)
-        z_a = torch.cat([z_a, T,   type_A], axis=-1)
-        z_c = torch.cat([z_c, T,   type_C], axis=-1)
+        # Q: [0, Q(t=0), ..., Q(t=tau-1)]  — prepend zero (dummy initial slot)
+        # V: [V(t=0), ..., V(t=tau-1), 0]  — append zero (overwritten to Y in boundary)
+        def _prepend_zero(x):
+            return torch.cat([torch.zeros(batch_size, 1, 1, device=x.device), x], dim=1)
 
-        # transformer
-        mask = _get_attention_mask(tau, z_L.device)
-        x = torch.cat([z_W, z_L, z_A, z_C, z_Y], axis=1) # shape: (batch_size, 4 * tau, dim_emb+dim_emb_time+dim_emb_type)
-        x = self.transformer(x, mask=mask)
+        def _append_zero(x):
+            return torch.cat([x, torch.zeros(batch_size, 1, 1, device=x.device)], dim=1)
 
-        # C[t-1] > Y[t-1] > (L[t] > A[t] > C[t] > Y[t]) > L(t+1) > A(t+1)
+        Q      = torch.sigmoid(_prepend_zero(logit_Q_raw))
+        Q_star = torch.sigmoid(_prepend_zero(logit_Q_star_raw))
+        V      = torch.sigmoid(_append_zero(logit_V_raw))
+        V_star = torch.sigmoid(_append_zero(logit_V_star_raw))
 
-        # input:  W[0:1], L[0:tau],   A[0:tau],   C[0:tau], Y[0:tau]
-        # output: _[0:1], G_a[0:tau], G_c[0:tau], Q[0:tau], _[0:tau]
-        z_G_a, z_G_c, z_Q, _ = x[:,1:,:].reshape(batch_size, 4, tau, -1).transpose(0, 1)
-
-        G_a = self.G_a(z_G_a)
-        G_c = self.G_c(z_G_c)
-
-        logit_Q = torch.zeros(batch_size, tau + 1, 1, device=A.device)
-        logit_Q[:, 1:] = self.logit_Q(z_Q)
-
-        eps = self.eps.view(1, tau, 1).repeat(batch_size, 1, 1)
-
-        logit_Q_star = torch.zeros(batch_size, tau + 1, 1, device=A.device)
-        logit_Q_star[:, 1:] = logit_Q[:, 1:] + eps
-
-        Q = torch.sigmoid(logit_Q)
-        Q_star = torch.sigmoid(logit_Q_star)
-
-        # ----------------------------------------------
-        # Counterfactual
-        x = torch.cat([z_W, z_L, z_a, z_c, z_Y], axis=1) # shape: (batch_size, 3*tau, dim_emb+dim_emb_time+dim_emb_type)
-        x = self.transformer(x, mask=mask)
-
-        _, _, z_V, _ = x[:,1:,:].reshape(batch_size, 4, tau, -1).transpose(0, 1)
-
-        logit_V = torch.zeros(batch_size, tau + 1, 1, device=A.device)
-        logit_V[:, :-1] = self.logit_Q(z_V).detach() # block back propagation
-
-        logit_V_star = torch.zeros(batch_size, tau + 1, 1, device=A.device)
-        logit_V_star[:, :-1] = logit_V[:, :-1] + eps.detach()
-
-        V = torch.sigmoid(logit_V)
-        V_star = torch.sigmoid(logit_V_star)
-
-        # degeneration of Q
         Q, Q_star, V, V_star = self._set_deterministic_Q(Q, Q_star, V, V_star, Y)
- 
-        # IPW
-        J_a = (A == a) / (G_a * A + (1 - G_a) * (1 - A)).detach()
+
+        g = self.clever_weights(p_A, p_C, A, C, gstar)
+
+        # IC without the t=0 centring term; the full-sample centring
+        # V*(0) - psi is added in get_estimates_from_prediction.
+        IC_tail = (g[:, 1:] * (V_star[:, 1:] - Q_star[:, 1:])).sum(dim=1)   # (B, 1)
+        IC = IC_tail + (V_star[:, 0] - Q_star[:, 0])
+
+        return {
+            "Q": Q, "Q_star": Q_star,
+            "V": V, "V_star": V_star,
+            "p_A": p_A, "p_C": p_C,
+            "g": g, "IC": IC, "IC_tail": IC_tail,
+            "logit_Q_raw": logit_Q_raw, "logit_V_cls": logit_V_cls,
+            "logit_Q_critic": logit_Q_critic,
+        }
+
+    def clever_weights(self, p_A, p_C, A, C, gstar):
+        """Cumulative IPW weights ``g`` of shape (B, tau + 1, 1).
+
+        ``g[:, t+1] = prod_{s<=t} g*(A_s|H_s) / g(A_s|H_s) * 1(C_s=0) / P(C_s=0|H_s)``
+        (clipped at ``max_weight``).
+        """
+        batch_size, tau = A.shape[0], A.shape[1]
+        A_idx = A.long()
+        J_a = gstar.gather(-1, A_idx) / p_A.gather(-1, A_idx).detach()
         g_a = torch.ones(batch_size, tau + 1, 1, device=A.device)
         g_a[:, 1:] = J_a.cumprod(dim=1)
 
-        J_c = (C == 0) / (G_c * C + (1 - G_c) * (1 - C)).detach()
+        J_c = torch.where(C == 0, 1.0 / p_C[..., :1].detach(), torch.zeros_like(C))
         g_c = torch.ones(batch_size, tau + 1, 1, device=A.device)
         g_c[:, 1:] = J_c.cumprod(dim=1)
 
-        g = g_a * g_c
-        g = torch.clip(g, 0, 100)
+        return torch.clip(g_a * g_c, 0, self.max_weight)
 
-        # influence curve
-        IC = (g * (V_star - Q_star)).sum(dim=1)
+    # ------------------------------------------------------------------
+    # Deterministic boundary conditions on Q / V
+    # ------------------------------------------------------------------
 
-        return {
-            "Q": Q,
-            "Q_star": Q_star,
-            "V": V,
-            "V_star": V_star,
-            "G_a": G_a,
-            "G_c": G_c,
-            "g": g,
-            "IC": IC,
-        }
-    
     def _set_deterministic_Q(self, Q, Q_star, V, V_star, Y):
         n, tau, _ = Y.shape
+        Y_ever = masks.ever(Y)                              # absorbing event indicator
 
-        R = torch.ones((n, tau + 1, 1), device=Y.device) # suvrival indicator
-        R[:, 2:] = 1 - Y[:, :-1]
+        R  = torch.ones((n, tau + 1, 1), device=Y.device)
+        R[:, 1:] = masks.no_event_before(Y)                 # survival indicator
 
-        T0 = torch.zeros((n, tau + 1, 1), device=Y.device) # indicator of t == 0
+        T0 = torch.zeros((n, tau + 1, 1), device=Y.device)
         T0[:, 0] = 1
 
-        V[:, -1] = Y[:, -1]
-        V[:, 1:-1] = torch.where(Y[:, :-1] == 1, 1, V[:, 1:-1]) # V_{t+1} = 1 if Y_t = 1 for t = 0, ..., tau-1    
-        
-        Q = torch.where(R == 1, Q, 1) # Q_{t+2} = 1 if Y_t = 1 for t = 0, ..., tau-1
-        Q = torch.where(T0 == 0, Q, V[:, 0].mean())
+        # V boundary
+        V[:, -1]    = Y_ever[:, -1]
+        V[:, 1:-1]  = torch.where(Y_ever[:, :-1] == 1, torch.ones_like(V[:, 1:-1]), V[:, 1:-1])
 
-        V_star[:, -1] = Y[:, -1]
-        V_star[:, 1:-1] = torch.where(Y[:, :-1] == 1, 1, V_star[:, 1:-1]) # Q_{t+1} = 1 if Y_t = 1 for t = 0, ..., tau-1
-        
-        Q_star = torch.where(R == 1, Q_star, 1) # Q_{t+2} = 1 if Y_t = 1 for t = 0, ..., tau-1
-        Q_star = torch.where(T0 == 0, Q_star, V_star[:, 0].mean())
+        V_star[:, -1]   = Y_ever[:, -1]
+        V_star[:, 1:-1] = torch.where(Y_ever[:, :-1] == 1, torch.ones_like(V_star[:, 1:-1]), V_star[:, 1:-1])
+
+        # Q boundary
+        Q      = torch.where(R == 1, Q,      torch.ones_like(Q))
+        Q      = torch.where(T0 == 0, Q,     V[:, 0].mean() * torch.ones_like(Q))
+
+        Q_star = torch.where(R == 1, Q_star, torch.ones_like(Q_star))
+        Q_star = torch.where(T0 == 0, Q_star, V_star[:, 0].mean() * torch.ones_like(Q_star))
 
         return Q, Q_star, V, V_star
 
-    def loss(self, S_hat, S):
-        Q, Q_star, V, V_star, G_a, G_c, g, IC = S_hat.values()
-        W, L, A, C, Y, a = S.values()
+    # ------------------------------------------------------------------
+    # Canonical gradient (post-training debiasing)
+    # ------------------------------------------------------------------
 
-        H = nn.BCELoss(reduction='none')
-
-        R = torch.ones_like(Y)
-        R[:, 1:] = (1 - Y[:, :-1]) # indicator of survival
-
-        R_C = torch.ones_like(C)
-        R_C[:, 1:] = (1 - C[:, :-1]) # indicator of survival
-
-        loss_Q = (R * (1 - C) * H(Q[:, 1:], V[:, 1:])).sum(dim=1).mean()
-
-        loss_G_a = (R * R_C * H(G_a, A)).sum(dim=1).mean()
-        loss_G_c = (R * R_C * H(G_c, C)).sum(dim=1).mean()
-
-        loss_Q_star = (g[:, 1:] * R * H(Q_star[:, 1:], V_star[:, 1:])).sum(dim=1).mean()
-        loss_Q_last = (R[:,-1] * (1 - C[:, -1]) * H(Q_star[:, -1], V_star[:, -1])).mean()
-
-        loss = loss_Q + self.alpha * loss_G_a + self.beta * loss_G_c
-
-        return {
-            "L": loss,
-            "Q": loss_Q,
-            "G": loss_G_a + loss_G_c,
-            "G_a": loss_G_a,
-            "G_c": loss_G_c,
-            "GQ": loss_Q + loss_G_a + loss_G_c,
-            "Q_star": loss_Q_star,
-            "Q_last": loss_Q_last,
-            "PnIC": IC.mean(),
-            "PnIC2": (IC ** 2).mean()
-        }
-
-    def training_step(self, batch, batch_idx):
-        loss = self.loss(self(batch), batch)
-
-        for k, v in loss.items():
-            self.log(f"train/{k}", v, on_step=False, on_epoch=True, prog_bar=(k == "L"), logger=True)
-        
-        return loss["L"]
-
-    def validation_step(self, batch, batch_idx):
-        loss = self.loss(self(batch), batch)
-
-        for k, v in loss.items():
-            self.log(f"val/{k}", v, on_step=False, on_epoch=True, prog_bar=(k == "L"), logger=True)
-    
-    def test_step(self, batch, batch_idx):
-        loss = self.loss(self(batch), batch)
-
-        for k, v in loss.items():
-            self.log(f"test/{k}", v, on_step=False, on_epoch=True, prog_bar=(k == "L"), logger=True)
-        
-        return loss["L"]
-
-    def predict_step(self, batch, batch_idx):
-        x = self(batch)
-        x["loss"] = self.loss(x, batch)
-
-        x["Q_l"] = x["Q"]
-        x["Q_l_star"] = x["Q_star"]
-        x["Q_a"] = x["V"]
-        x["Q_a_star"] = x["V_star"]
-        
-        return x
-
-    def configure_optimizers(self):
-        return torch.optim.Adam(self.parameters(), lr=self.learning_rate)
-
-    def solve_canonical_gradient(self, trainer, loader, tau):
-        eps = torch.zeros(tau+1)
-
-        # survival indicator (needed for weight computation)
-        r = np.ones((len(loader.dataset), tau))
-        Y = np.concatenate([x["Y"] for x in loader], axis=0)[:,:,0]
-        r[:, 1:] = 1 - Y[:,:-1]
-
-        preds = trainer.predict(self, loader)
-        y_hat = np.concatenate([x["Q"] for x in preds], axis=0)[:,:,0]
-        y = np.concatenate([x["V"] for x in preds], axis=0)[:,:,0]
-        g = np.concatenate([x["g"] for x in preds], axis=0)[:,:,0]
-
-        for t in reversed(range(tau)):
-            eps[t] = solve_one_dimensional_submodel(
-                y_hat[:,t+1], 
-                expit(logit(y[:,t+1]) + float(eps[t+1])), 
-                r[:,t] * g[:,t+1]
-                )
-
-            print(t + 1, eps[t])
-
-        self.eps = torch.nn.Parameter(eps[:-1], requires_grad=False)
+    @torch.no_grad()
+    def _predict_all(self, loader, device):
+        """Run predict loop; return list of per-batch output dicts (CPU)."""
+        self.eval()
+        results = []
+        for batch in loader:
+            batch = {k: v.to(device) for k, v in batch.items()}
+            out = self(batch)
+            results.append({k: v.cpu() for k, v in out.items()})
+            results[-1]["Y"] = batch["Y"].cpu()
+            results[-1]["gstar"] = batch["gstar"].cpu()
+        return results
 
     def solve_canonical_gradient_common_eps(
-            self,
-            trainer, 
-            loader, 
-            tau, 
-            max_iter=1000, 
-            tol=1e-6, 
-            stop_pnic_se_ratio=False,
-            max_delta_eps=None,
-            ):
+        self,
+        loader,
+        device,
+        max_iter: int = 1000,
+        tol: float = 1e-6,
+        stop_pnic_se_ratio: bool = False,
+        max_delta_eps=None,
+        verbose: bool = True,
+    ) -> dict:
+        """Iterative TMLE targeting with a single (time-common) fluctuation eps.
+
+        Fluctuation submodel on the logit scale: ``Q_t(a) -> expit(logit Q_t(a) + eps)``
+        for every treatment class ``a``; the pseudo-outcome ``V_{t+1} = sum_a
+        g*(a|H) Q_{t+1}(a)`` is recomputed under the updated ``eps`` at each
+        iteration (this matters for stochastic interventions).
+
+        Returns a dict of targeting diagnostics.
+        """
         n = len(loader.dataset)
-        r = np.ones((n, tau))
-        Y = np.concatenate([x["Y"] for x in loader], axis=0)[:,:,0]
-        r[:, 1:] = 1 - Y[:,:-1]
+        tau = self.tau
+        eps0 = float(self.eps[0].item()) if tau > 0 else 0.0
 
-        preds = trainer.predict(self, loader)
-        y_hat = np.concatenate([x["Q"] for x in preds], axis=0)[:,1:tau+1,0]
-        y = np.concatenate([x["V"] for x in preds], axis=0)[:,1:tau+1,0]
-        g = np.concatenate([x["g"] for x in preds], axis=0)[:,1:tau+1,0]
-        H = r * g
+        preds = self._predict_all(loader, device)
 
-        eps = np.zeros(max_iter)
+        def _cat(key):
+            return torch.cat([p[key] for p in preds], dim=0).double().numpy()
 
+        Y_all = masks.ever(_cat("Y")[:, :, 0])     # (n, tau), absorbing
+        lq    = _cat("logit_Q_raw")[:, :, 0]       # (n, tau)
+        lv    = _cat("logit_V_cls")                # (n, tau, J)
+        gstar = _cat("gstar")                      # (n, tau, J)
+        g     = _cat("g")[:, 1:tau + 1, 0]         # (n, tau)
+
+        r        = masks.no_event_before(Y_all)   # alive entering t
+        H        = r * g
+
+        def _targets(e):
+            # Q_t = 1 deterministically once the event has occurred
+            y_hat = np.where(r == 0, 1.0, expit(lq + e))
+            y = np.empty((n, tau))
+            if tau > 1:
+                v = mix_prob_np(lv[:, 1:] + e, gstar[:, 1:])
+                y[:, :-1] = np.where(Y_all[:, :-1] == 1, 1.0, v)
+            y[:, -1] = Y_all[:, -1]
+            return y_hat, y
+
+        eps_vals = []
+        total = eps0
+        converged = False
+        stop_reason = "max_iter"
+        ratio = np.nan
         for i in range(max_iter):
-            _eps = solve_one_dimensional_submodel(y_hat.ravel(), y.ravel(), H.ravel())
-
+            y_hat, y = _targets(total)
+            _eps = solve_one_dimensional_submodel_offset(
+                (lq + total).ravel(), y.ravel(), H.ravel()
+            )
             if max_delta_eps is not None:
-                _eps = np.clip(_eps, -max_delta_eps, max_delta_eps)
-
-            eps[i] = _eps
-
-            y_hat = expit(logit(y_hat) + eps[i])
-            y[:,:-1] = expit(logit(y[:,:-1]) + eps[i])
+                _eps = float(np.clip(_eps, -max_delta_eps, max_delta_eps))
+            eps_vals.append(float(_eps))
+            total += _eps
 
             if stop_pnic_se_ratio:
+                y_hat, y = _targets(total)
                 ic = (g * (y - y_hat)).sum(axis=1)
                 se = np.sqrt((ic ** 2).mean() / n)
-                if np.abs(ic.mean() / se) < 1 / np.log(n):
+                ratio = float(np.abs(ic.mean() / se)) if se > 0 else 0.0
+                if ratio < 1 / np.log(n):
+                    converged, stop_reason = True, "pnic_se_ratio"
                     break
 
-            if np.abs(eps[i]) < tol:
+            if np.abs(_eps) < tol:
+                converged, stop_reason = True, "tol"
                 break
 
-        print('eps: ', eps[:i+1])
-        print('eps.sum = ', eps.sum())
+        if verbose:
+            print(f"eps: {np.array(eps_vals)}")
+            print(f"eps.sum = {total - eps0}")
 
-        eps = torch.full((tau,), eps.sum())
-        self.eps = torch.nn.Parameter(eps, requires_grad=False)
+        self.eps = nn.Parameter(
+            torch.full((tau,), total, device=device, dtype=torch.float32),
+            requires_grad=False,
+        )
 
-    def get_estimates_from_prediction(self, pred, loader, verbose=True):
-        Q_l_star = torch.cat([x["Q_l_star"] for x in pred], axis=0).detach().numpy().squeeze()
-        Q_a_star = torch.cat([x["Q_a_star"] for x in pred], axis=0).detach().numpy().squeeze()
-        ic = torch.cat([x["IC"] for x in pred], axis=0).detach().numpy().squeeze()
+        return {
+            "eps_total": float(total),
+            "eps_steps": eps_vals,
+            "n_iter": len(eps_vals),
+            "converged": converged,
+            "stop_reason": stop_reason,
+            "pnic_se_ratio": ratio,
+        }
 
-        PnIC = ic.mean()
+    # ------------------------------------------------------------------
+    # Estimate extraction
+    # ------------------------------------------------------------------
+
+    def get_estimates_from_prediction(self, preds: list, verbose: bool = True):
+        """Return ``(est, se, ic)`` with ``ic`` the per-subject efficient
+        influence curve ``sum_{t>=1} g_t (V*_t - Q*_t) + V*_0 - psi``."""
+        V0      = torch.cat([p["V_star"][:, 0, 0] for p in preds], dim=0).double().numpy()
+        ic_tail = torch.cat([p["IC_tail"][:, 0] for p in preds], dim=0).double().numpy()
+
+        est = float(V0.mean())
+        ic  = ic_tail + V0 - est
+        se  = float(np.sqrt((ic ** 2).mean() / ic.shape[0]))
+
+        PnIC  = ic.mean()
         PnIC2 = (ic ** 2).mean()
-        EIC = np.abs(PnIC / PnIC2 ** 0.5)
-
-        # self.W[index], self.L[index], self.A[index], self.Y[index], self.A_cf_1[index]
-        Y = torch.cat([x["Y"] for x in loader], axis=0).detach().numpy()[:,:,0]
-        R = np.ones((Y.shape[0], Y.shape[1] + 1))
-        R[:, 2:] = 1 - Y[:, :-1]
-
-        est = Q_a_star[:, 0].mean()
-        se = np.sqrt((ic ** 2).mean() / ic.shape[0])
+        EIC   = np.abs(PnIC / PnIC2 ** 0.5) if PnIC2 > 0 else 0.0
 
         if verbose:
-            print("est: ", est)
-            print("CI: ", est - 1.96 * se, est + 1.96 * se)
-            print("se: ", se)
-
-            # print("lambda = {}".format(model.lam))
-            print("E_n[IC] = {}".format(PnIC))
-            print("PnIC/√PnIC2 = {}".format(EIC))
-
-            print("Q_l_star", (R * Q_l_star).sum(axis=0) / R.sum(axis=0))
-            print("Q_a_star", (R * Q_a_star).sum(axis=0) / R.sum(axis=0))
+            print(f"est:           {est:.6f}")
+            print(f"CI (95%):      [{est - 1.96*se:.6f}, {est + 1.96*se:.6f}]")
+            print(f"se:            {se:.6f}")
+            print(f"E_n[IC]:       {PnIC:.6f}")
+            print(f"PnIC/√PnIC2:   {EIC:.6f}")
 
         return est, se, ic
