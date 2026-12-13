@@ -7,6 +7,7 @@ from ..utils import solve_one_dimensional_submodel_offset
 from .categorical import mix_logits, mix_prob_np, categorical_nll
 from .g_model import GModel
 from .q_model import QModel
+from . import masks
 
 
 class DeepLTMLE(nn.Module):
@@ -187,19 +188,20 @@ class DeepLTMLE(nn.Module):
 
     def _set_deterministic_Q(self, Q, Q_star, V, V_star, Y):
         n, tau, _ = Y.shape
+        Y_ever = masks.ever(Y)                              # absorbing event indicator
 
         R  = torch.ones((n, tau + 1, 1), device=Y.device)
-        R[:, 2:] = 1 - Y[:, :-1]                            # survival indicator
+        R[:, 1:] = masks.no_event_before(Y)                 # survival indicator
 
         T0 = torch.zeros((n, tau + 1, 1), device=Y.device)
         T0[:, 0] = 1
 
         # V boundary
-        V[:, -1]    = Y[:, -1]
-        V[:, 1:-1]  = torch.where(Y[:, :-1] == 1, torch.ones_like(V[:, 1:-1]), V[:, 1:-1])
+        V[:, -1]    = Y_ever[:, -1]
+        V[:, 1:-1]  = torch.where(Y_ever[:, :-1] == 1, torch.ones_like(V[:, 1:-1]), V[:, 1:-1])
 
-        V_star[:, -1]   = Y[:, -1]
-        V_star[:, 1:-1] = torch.where(Y[:, :-1] == 1, torch.ones_like(V_star[:, 1:-1]), V_star[:, 1:-1])
+        V_star[:, -1]   = Y_ever[:, -1]
+        V_star[:, 1:-1] = torch.where(Y_ever[:, :-1] == 1, torch.ones_like(V_star[:, 1:-1]), V_star[:, 1:-1])
 
         # Q boundary
         Q      = torch.where(R == 1, Q,      torch.ones_like(Q))
@@ -292,14 +294,13 @@ class DeepLTMLE(nn.Module):
         def _cat(key):
             return torch.cat([p[key] for p in preds], dim=0).double().numpy()
 
-        Y_all = _cat("Y")[:, :, 0]                 # (n, tau)
+        Y_all = masks.ever(_cat("Y")[:, :, 0])     # (n, tau), absorbing
         lq    = _cat("logit_Q_raw")[:, :, 0]       # (n, tau)
         lv    = _cat("logit_V_cls")                # (n, tau, J)
         gstar = _cat("gstar")                      # (n, tau, J)
         g     = _cat("g")[:, 1:tau + 1, 0]         # (n, tau)
 
-        r        = np.ones((n, tau))
-        r[:, 1:] = 1 - Y_all[:, :-1]
+        r        = masks.no_event_before(Y_all)   # alive entering t
         H        = r * g
 
         def _targets(e):

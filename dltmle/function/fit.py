@@ -13,6 +13,7 @@ from ..model.dltmle import DeepLTMLE
 from ..model.q_model import QModel
 from ..model.linear import LinearGModel, LinearQModel
 from ..model.categorical import categorical_nll, mix_logits, check_censoring_timing
+from ..model import masks
 from ..intervention import resolve_intervention
 from ..ral import RALEstimate
 from ..utils import (
@@ -143,13 +144,9 @@ class BatchLoader:
 # ---------------------------------------------------------------------------
 
 def _at_risk(C, Y):
-    """Survival indicator R(t) = 1 - Y(t-1) and not-yet-censored R_C(t)."""
-    R = torch.ones_like(Y)
-    R[:, 1:] = 1 - Y[:, :-1]
-    cens = (C > 0).to(C.dtype)
-    R_C = torch.ones_like(C)
-    R_C[:, 1:] = 1 - torch.cummax(cens, dim=1).values[:, :-1]
-    return R, R_C
+    """No event before t ``R(t)`` and not censored before t ``R_C(t)``
+    (both cummax-based, see :mod:`dltmle.model.masks`)."""
+    return masks.no_event_before(Y), masks.uncens_before(C)
 
 
 def _g_loss_parts(p_A, p_C, batch, censoring_timing: str = "after_treatment"):
@@ -175,24 +172,28 @@ def _q_loss(logit_Q, logit_V, batch):
 
     ``logit_V`` is the target-network value under the intervention,
     ``V(t) = sum_a g*(a|H_t) Q_t(a)`` (see :func:`mix_logits`).
-    V_set(t) = 1 if Y(t-1)==1 (event absorption), V(t) otherwise.
+    V_set(t) = 1 if an event occurred before t (absorption), V(t) otherwise.
     V_set(tau) = Y(tau-1) (terminal boundary).
+
+    Rows enter the loss if no event occurred before t and the subject is
+    uncensored through C_t (same cummax-based risk sets as :func:`_g_loss`).
     """
     C, Y = batch["C"], batch["Y"]
     bce = nn.BCELoss(reduction="none")
 
-    R = torch.ones_like(Y);  R[:, 1:] = 1 - Y[:, :-1]   # survival indicator
-    uncens = (C == 0).to(Y.dtype)
+    R = masks.no_event_before(Y)
+    uncens = masks.uncens_through(C)
+    Y_ever = masks.ever(Y)
 
     Q = torch.sigmoid(logit_Q)                                # (B, tau, 1)
     V = torch.sigmoid(logit_V.detach())                       # (B, tau, 1)
 
     V_absorbed = torch.cat([
         V[:, :1],
-        torch.where(Y[:, :-1] == 1, torch.ones_like(V[:, 1:]), V[:, 1:]),
+        torch.where(Y_ever[:, :-1] == 1, torch.ones_like(V[:, 1:]), V[:, 1:]),
     ], dim=1)   # (B, tau, 1)
 
-    V_target = torch.cat([V_absorbed[:, 1:], Y[:, -1:]], dim=1)   # (B, tau, 1)
+    V_target = torch.cat([V_absorbed[:, 1:], Y_ever[:, -1:]], dim=1)   # (B, tau, 1)
 
     return (R * uncens * bce(Q, V_target)).sum(dim=1).mean()
 
@@ -352,7 +353,50 @@ def _as_panel(W, L, A, C, Y):
             raise ValueError(f"{name} must contain non-negative integer class codes")
     if not np.all(np.isin(Y, (0, 1))):
         raise ValueError("Y must be binary (0/1)")
+    _check_absorbing(C[..., 0], Y[..., 0])
     return W, L, A, C, Y
+
+
+def _check_absorbing(C, Y):
+    """Validate the absorbing coding of ``Y`` and ``C`` (n, tau).
+
+    * ``Y`` must be non-decreasing in t (1 from the event interval onwards);
+    * ``1(C > 0)`` must be non-decreasing in t (censoring is absorbing);
+    * censoring must not occur at or before the event interval (the outcome
+      is unobserved from the censoring row on, so ``Y = 1`` on or after a
+      censoring row is contradictory).
+
+    Invalid data raise instead of being silently repaired: an event-interval
+    -only ``Y`` (1 at the event, 0 afterwards) would otherwise put post-event
+    rows back into the risk set and change the estimate.  :func:`~dltmle.
+    data.long_to_panel` produces valid panels; for arrays coded with
+    event-only indicators use ``np.maximum.accumulate(Y, axis=1)``.
+    """
+    def _ids(mask):
+        return np.flatnonzero(mask)[:5].tolist()
+
+    bad = np.any(np.diff(Y, axis=1) < 0, axis=1)
+    if bad.any():
+        raise ValueError(
+            f"Y must be absorbing (non-decreasing over time: 1 from the event interval "
+            f"onwards); {int(bad.sum())} subjects violate this (row indices {_ids(bad)}). "
+            "If Y marks only the event interval, pass np.maximum.accumulate(Y, axis=1).")
+    cens = C > 0
+    bad = np.any(np.diff(cens.astype(np.int8), axis=1) < 0, axis=1)
+    if bad.any():
+        raise ValueError(
+            f"censoring must be absorbing (C > 0 from the censoring interval onwards); "
+            f"{int(bad.sum())} subjects violate this (row indices {_ids(bad)}). "
+            "If C marks only the censoring interval, carry the code forward.")
+    tau = Y.shape[1]
+    first_y = np.where(Y.any(axis=1), Y.argmax(axis=1), tau)
+    first_c = np.where(cens.any(axis=1), cens.argmax(axis=1), tau)
+    bad = (first_c <= first_y) & (first_y < tau)
+    if bad.any():
+        raise ValueError(
+            f"Y = 1 on or after a censoring row (C > 0) for {int(bad.sum())} subjects "
+            f"(row indices {_ids(bad)}); the outcome is unobserved once censored — set "
+            "Y = 0 from the censoring row on, or C = 0 if the event was observed.")
 
 
 def _n_classes(x, given, name):
@@ -408,10 +452,7 @@ def _propensity_from_g(g_model, W, L, A, C, Y, hp, device, J, K, censoring_timin
 def _propensity_diagnostics(p_A, p_C, A, C, Y, J, K, censoring_timing="after_treatment"):
 
     n, tau = A.shape
-    R = np.ones((n, tau)); R[:, 1:] = 1 - Y[:, :-1]
-    cens = np.maximum.accumulate(C > 0, axis=1)
-    R_C = np.ones((n, tau)); R_C[:, 1:] = 1 - cens[:, :-1]
-    risk = (R * R_C) > 0
+    risk = (masks.no_event_before(Y) * masks.uncens_before(C)) > 0
     risk_A = risk if censoring_timing == "after_treatment" else risk & (C == 0)
 
     pa_obs = np.take_along_axis(p_A, A[..., None], -1)[..., 0][risk_A]
@@ -483,11 +524,7 @@ def _init_g_bias(g_model, A, C, Y, censoring_timing):
     """Initialise the g^A / g^C head biases at the log marginal odds vs class 0
     (opt-in hparam ``init_bias``; speeds up fitting of rare classes)."""
     A_i, C_i, Y0 = A[..., 0].astype(int), C[..., 0].astype(int), Y[..., 0]
-    n, tau = A_i.shape
-    R = np.ones((n, tau)); R[:, 1:] = 1 - Y0[:, :-1]
-    cens = np.maximum.accumulate(C_i > 0, axis=1)
-    R_C = np.ones((n, tau)); R_C[:, 1:] = 1 - cens[:, :-1]
-    risk = (R * R_C) > 0
+    risk = (masks.no_event_before(Y0) * masks.uncens_before(C_i)) > 0
     risk_A = risk if censoring_timing == "after_treatment" else risk & (C_i == 0)
     for head, x, m, mask in ((g_model.G_a, A_i, g_model.n_treatment, risk_A),
                              (g_model.G_c, C_i, g_model.n_censoring, risk)):
