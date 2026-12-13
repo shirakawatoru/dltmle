@@ -119,7 +119,7 @@ res.metadata()            # version, seed, device, deterministic, hparams（実�
 ```
 
 - `estimate(W, L, A, C, Y, intervention, ...)`: 配列版（同じ結果型）。long 版とは完全一致する（テスト済み）。
-- `estimate_file(path, ...)`: Parquet / CSV。Parquet を読むには `pip install dltmle[parquet]`（pyarrow）が要る。
+- `estimate_file(path, ...)`: Parquet / CSV。Parquet を読むには `pip install "dltmle[parquet]"`（pyarrow）が要る。
 - long 形式の規則: 各 ID の行は時間グリッドの先頭から連続していること。最初のイベント行または打ち切り行で追跡終了とし、
   それ以降の行は警告付きで捨てる。コードなしで途中終了した ID はエラーにする（`implicit_censoring=<level>` を指定すれば、
   次の時点に打ち切りを置く）。共変量は数値のみで、欠測は不可（R 側で前処理する）。`standardize=True` で z-score 化する。

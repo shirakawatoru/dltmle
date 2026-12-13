@@ -1,38 +1,51 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dltmle"
 version = "0.1.0"
-requires-python = ">=3.11"
 description = "Deep LTMLE: Longitudinal Targeted Minimum Loss-based Estimation with Temporal-Difference Heterogenous-Token Transformer"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+# Lower bounds are the oldest versions the test suite has been run against
+# (Python 3.10 + these exact versions, CPU).  No upper bounds on purpose:
+# install the CUDA build of torch first and pip will keep it.
 dependencies = [
-    "matplotlib>=3.10.9",
-    "numpy>=2.4.6",
-    "optuna>=4.0.0",
-    "pandas>=3.0.3",
-    "scipy>=1.17.1",
-    "torch>=2.12.0",
-    "tqdm>=4.67.3",
+    "numpy>=1.23",
+    "optuna>=3.1",
+    "pandas>=1.5",
+    "scipy>=1.9",
+    "torch>=2.0",
+    "tqdm>=4.64",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
-parquet = [
-    "pyarrow>=26.0.1",
+# Parquet input for estimate_file / read_table / the CLI.
+parquet = ["pyarrow>=10"]
+# For pip users who want to run the test suite (`pip install ".[test]"`);
+# developers using uv get the same via the `dev` dependency group.
+test = ["pytest>=7.4"]
+
+[project.urls]
+Homepage = "https://github.com/shirakawatoru/dltmle"
+Issues = "https://github.com/shirakawatoru/dltmle/issues"
+
+[dependency-groups]
+dev = [
+    "pyarrow>=10",
+    "pytest>=7.4",
 ]
 
 [tool.setuptools.packages.find]
-exclude = ["notebooks"]
+include = ["dltmle*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["slow: repeated-simulation tests, skipped unless --runslow"]
-
-[dependency-groups]
-dev = [
-    "pyarrow>=26.0.1",
-    "pytest>=9.0.3",
-]
-

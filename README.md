@@ -2,7 +2,7 @@
 
 <img src="dltmle_logo.png" width="800"/>
 
-[![Python: 3.9+](https://img.shields.io/badge/python-3.9+-blue)](https://www.python.org/)
+[![Python: 3.10+](https://img.shields.io/badge/python-3.10+-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 </div>
 
@@ -12,11 +12,62 @@
 Laan](https://vanderlaan-lab.org/)
 
 
-## Install 
+## Install
+
+Requires Python 3.10+. Dependencies: numpy, pandas, scipy, torch (>= 2.0),
+optuna, tqdm. No upper bounds are pinned.
+
+### Users (pip)
+
+Install from the `main` branch on GitHub into any virtualenv / conda env
+(this is also what the R wrapper does through reticulate):
 
 ```bash
-pip install git+https://github.com/shirakawatoru/dltmle.git
+pip install "dltmle @ git+https://github.com/shirakawatoru/dltmle.git"
 ```
+
+Optional extras:
+
+| extra     | adds      | needed for                                                       |
+|-----------|-----------|------------------------------------------------------------------|
+| `parquet` | `pyarrow` | reading Parquet in `estimate_file` / `read_table` / the CLI      |
+| `test`    | `pytest`  | running the test suite (`pytest tests/`) from a source checkout   |
+
+```bash
+pip install "dltmle[parquet] @ git+https://github.com/shirakawatoru/dltmle.git"
+```
+
+To install a specific branch, tag or commit, append `@<ref>` to the URL
+(e.g. `...dltmle.git@v0.1.0`).
+
+**GPU / CUDA:** pip will otherwise pull the default `torch` wheel from PyPI
+(CPU-only on macOS / aarch64; a bundled-CUDA build on x86-64 Linux that may not
+match your driver). If you need a particular CUDA build, install torch
+**first** following <https://pytorch.org/get-started/locally/>, e.g.
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+pip install "dltmle @ git+https://github.com/shirakawatoru/dltmle.git"
+```
+
+dltmle accepts any torch >= 2.0, so the already-installed torch is kept.
+
+### Developers (uv)
+
+The development environment is managed with [uv](https://docs.astral.sh/uv/)
+and pinned by `uv.lock`:
+
+```bash
+git clone https://github.com/shirakawatoru/dltmle.git
+cd dltmle
+uv sync                          # .venv with dltmle (editable) + dev group (pytest, pyarrow)
+uv run pytest tests/             # unit + integration tests (~2 min on CPU)
+uv run pytest tests/ --runslow   # also the slow repeated-simulation coverage tests
+```
+
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit
+`uv.lock`. Without uv, `pip install -e ".[parquet,test]"` gives an equivalent
+(unpinned) environment.
 
 ## Issues
 
