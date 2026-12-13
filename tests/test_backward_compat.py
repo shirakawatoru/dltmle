@@ -6,7 +6,10 @@ correctness checks (n=400 and 5 epochs give meaningless estimates).  They
 were re-pinned after intentional estimator fixes:
 
 * deep: B1 — Q_t(H, A_obs) in targeting / IC is evaluated with the EMA
-  target head (the function that defines V and psi) instead of the critic.
+  target head (the function that defines V and psi) instead of the critic;
+* linear: B6 — g fitted to the MLE (Newton / IRLS) and Q by fitted-Q
+  iteration with exact Newton solves, instead of SGD; the linear Q has
+  time indicators.  (The SGD-era hparams below are accepted and ignored.)
 
 Point estimates must match to numerical precision; SEs to 2% (relative).
 """
@@ -24,9 +27,9 @@ GOLDEN_LINEAR_HPARAMS = {"learning_rate": 1e-2, "alpha": 1.0, "beta": 1.0,
 # (estimator, a) -> (est, se); see the module docstring for provenance
 GOLDEN = {
     ("deep", 1.0):   (0.006781673913355917, 0.035860629936730004),
-    ("linear", 1.0): (0.00808076560497284, 0.032033417373895645),
+    ("linear", 1.0): (0.018655813608784228, 0.019708577809363147),
     ("deep", 0.0):   (0.07492612282745541, 0.29914753356803325),
-    ("linear", 0.0): (0.03934136778116226, 0.30487897992134094),
+    ("linear", 0.0): (0.11816778592765331, 0.022975802777987043),
 }
 
 

@@ -41,14 +41,15 @@ DEFAULT_HPARAMS = {
 }
 
 DEFAULT_LINEAR_HPARAMS = {
-    "learning_rate": 1e-2,
-    "alpha":         1.0,
-    "beta":          1.0,
-    "max_epochs":    200,
-    "batch_size":    256,
-    "warmup_ratio":  0.05,
-    "max_weight":    100.0,
-    "init_bias":     False,
+    # the linear baseline is fitted to the MLE by full-batch Newton / IRLS
+    # (g) and fitted-Q iteration with an exact Newton solve per iteration (Q);
+    # SGD-era keys (learning_rate, max_epochs, ...) are accepted and ignored
+    "batch_size":      256,      # prediction batch size only
+    "max_weight":      100.0,
+    "newton_max_iter": 100,
+    "newton_tol":      1e-10,
+    "fqi_max_iter":    200,
+    "fqi_tol":         1e-8,
 }
 
 ESTIMATORS = ("dltmle", "linear")
@@ -443,11 +444,58 @@ def _propensity_from_g(g_model, W, L, A, C, Y, hp, device, J, K, censoring_timin
         )
         pa.append(p_A.double().cpu().numpy())
         pc.append(p_C.double().cpu().numpy())
-    return _propensity_diagnostics(
+    out = _propensity_diagnostics(
         np.concatenate(pa), np.concatenate(pc),
         A[..., 0].astype(int), C[..., 0].astype(int), Y[..., 0], J, K,
         censoring_timing,
     )
+    out["score"] = _head_scores(g_model, W, L, A, C, Y, bs, device, censoring_timing)
+    return out
+
+
+def _head_scores(g_model, W, L, A, C, Y, bs, device, censoring_timing):
+    """Mean score (gradient of the log-likelihood per at-risk person-time)
+    of the output heads of g^A / g^C, max-abs norm.  For the linear model the
+    heads are the whole model, so this is ~0 at the MLE; for the deep model
+    it checks that the last layer is at a stationary point."""
+    heads = {"G_a": g_model.G_a, "G_c": g_model.G_c}
+    grads = {k: [torch.zeros_like(p) for p in h.parameters()] for k, h in heads.items()}
+    dtype = torch.float32
+    n_rows = {"G_a": 0.0, "G_c": 0.0}
+    with torch.enable_grad():
+        for s in range(0, W.shape[0], bs):
+            sl = slice(s, s + bs)
+            batch = {k: torch.tensor(x[sl], dtype=dtype, device=device)
+                     for k, x in (("W", W), ("L", L), ("A", A), ("C", C), ("Y", Y))}
+            p_A, p_C = g_model(batch["W"], batch["L"], batch["A"])
+            R, R_C = _at_risk(batch["C"], batch["Y"])
+            R_A = R_C if censoring_timing == "after_treatment" else R_C * (batch["C"] == 0).to(dtype)
+            for key, p, x, mask in (("G_a", p_A, batch["A"], R * R_A), ("G_c", p_C, batch["C"], R * R_C)):
+                nll = (mask * categorical_nll(p, x)).sum()
+                gr = torch.autograd.grad(nll, list(heads[key].parameters()), retain_graph=True)
+                for acc, g_ in zip(grads[key], gr):
+                    acc += g_.detach()
+                n_rows[key] += float(mask.sum())
+    return {k: float(max(g_.abs().max() for g_ in v)) / max(n_rows[k], 1.0)
+            for k, v in grads.items()}
+
+
+def _decile_calibration(p, y, mask, n_bins=10):
+    """Calibration of predicted probabilities ``p`` against 0/1 ``y`` by
+    deciles of ``p`` over ``mask`` rows: per bin mean predicted, observed
+    frequency, n; plus the largest absolute gap and binomial z-score."""
+    p, y = p[mask], y[mask].astype(float)
+    if p.size < n_bins:
+        return {"bins": [], "max_abs_gap": 0.0, "max_z": 0.0}
+    order = np.argsort(p, kind="stable")
+    bins = []
+    for idx in np.array_split(order, n_bins):
+        pm, om = float(p[idx].mean()), float(y[idx].mean())
+        sd = np.sqrt(max(pm * (1 - pm), 1e-12) / len(idx))
+        bins.append({"p_mean": pm, "observed": om, "n": int(len(idx)), "z": (om - pm) / sd})
+    return {"bins": bins,
+            "max_abs_gap": float(max(abs(b["observed"] - b["p_mean"]) for b in bins)),
+            "max_z": float(max(abs(b["z"]) for b in bins))}
 
 
 def _propensity_diagnostics(p_A, p_C, A, C, Y, J, K, censoring_timing="after_treatment"):
@@ -470,6 +518,11 @@ def _propensity_diagnostics(p_A, p_C, A, C, Y, J, K, censoring_timing="after_tre
         "censoring_mean_predicted": [float(p_C[..., k][risk].mean()) for k in range(K)],
         "p_treatment_observed_quantiles": _q(pa_obs),
         "p_uncensored_quantiles": _q(pc0),
+        "calibration": {
+            **{f"treatment_{j}": _decile_calibration(p_A[..., j], A == j, risk_A)
+               for j in (range(1, J) if J == 2 else range(J))},
+            "uncensored": _decile_calibration(p_C[..., 0], C == 0, risk),
+        },
     }
 
 
@@ -634,8 +687,21 @@ def _job_warnings(job, name, t_idx):
     return out
 
 
+SCORE_WARN = 1e-2        # mean score per person-time of the g heads (max-abs)
+CALIB_WARN_Z = 4.0       # decile calibration: |z| above this ...
+CALIB_WARN_GAP = 0.02    # ... and absolute gap above this
+
+
 def _propensity_warnings(prop):
     out = []
+    for head, val in prop.get("score", {}).items():
+        if val > SCORE_WARN:
+            out.append(f"g model head {head} is not at a stationary point of the likelihood "
+                       f"(mean score {val:.2g} per person-time); g may not have converged")
+    for what, cal in prop.get("calibration", {}).items():
+        if cal["max_z"] > CALIB_WARN_Z and cal["max_abs_gap"] > CALIB_WARN_GAP:
+            out.append(f"g looks miscalibrated for {what} within deciles of the predicted "
+                       f"probability (max gap {cal['max_abs_gap']:.3f}, z = {cal['max_z']:.1f})")
     q = prop.get("p_treatment_observed_quantiles", {})
     if q and q.get("q0.01", 1.0) < 0.01:
         out.append("1% of at-risk person-time has P(observed treatment) < 0.01 (positivity)")
@@ -743,32 +809,42 @@ def run_estimation(
                 seed_everything(int(seed) + k)
             loader = BatchLoader(dataset, hp["batch_size"], shuffle=True)
 
-            if k == 0:
-                if estimator == "dltmle":
-                    model = DeepLTMLE(
-                        dataset.dim_static, dataset.dim_dynamic, dataset.tau,
-                        n_treatment=J, n_censoring=K,
-                        censoring_timing=censoring_timing, **hp,
-                    )
-                    g_model, q_model = model.g_model, model.q_model
-                else:
+            if estimator == "linear":
+                # full-batch MLE (Newton / IRLS); no SGD, no randomness
+                if k == 0:
                     g_model = LinearGModel(dataset.dim_static, dataset.dim_dynamic, J, K,
                                            censoring_timing)
-                    q_model = LinearQModel(dataset.dim_static, dataset.dim_dynamic, J)
+                    ginfo = g_model.fit_mle(W, L, A, C, Y, max_iter=hp["newton_max_iter"],
+                                            tol=hp["newton_tol"])
+                    g_model.to(device)
+                    train_g = {"epoch": [0], "loss_G_a": [ginfo["G_a"]["nll_per_row"]],
+                               "loss_G_c": [ginfo["G_c"]["nll_per_row"]], "solver": ginfo}
+                q_model = LinearQModel(dataset.dim_static, dataset.dim_dynamic, J, tau=h)
+                qinfo = q_model.fit_fqi(
+                    dataset.W, dataset.L, dataset.A, dataset.C, dataset.Y, dataset.gstar,
+                    max_iter=hp["fqi_max_iter"], tol=hp["fqi_tol"],
+                    newton_max_iter=hp["newton_max_iter"])
+                q_model.to(device)
+                hist = {"epoch": list(range(qinfo["n_iter"])), "loss_Q": qinfo["loss_history"],
+                        "solver": {k_: v for k_, v in qinfo.items() if k_ != "loss_history"}}
+            elif k == 0:
+                model = DeepLTMLE(
+                    dataset.dim_static, dataset.dim_dynamic, dataset.tau,
+                    n_treatment=J, n_censoring=K,
+                    censoring_timing=censoring_timing, **hp,
+                )
+                g_model, q_model = model.g_model, model.q_model
                 if hp.get("init_bias", False):
                     _init_g_bias(g_model, A, C, Y, censoring_timing)
                 hist = _train_loop(g_model, q_model, loader, hp, device, log_dir, verbose)
                 train_g = {key: hist[key] for key in ("epoch", "loss_G_a", "loss_G_c")}
             else:
-                if estimator == "dltmle":
-                    q_model = QModel(
-                        dataset.dim_static, dataset.dim_dynamic, dataset.tau,
-                        hp["dim_model"], hp["nhead"], hp["num_layers"],
-                        hp.get("dim_feedforward"), hp.get("dropout", 0.1),
-                        n_treatment=J, ema_decay=hp.get("ema_decay", 0.99),
-                    )
-                else:
-                    q_model = LinearQModel(dataset.dim_static, dataset.dim_dynamic, J)
+                q_model = QModel(
+                    dataset.dim_static, dataset.dim_dynamic, dataset.tau,
+                    hp["dim_model"], hp["nhead"], hp["num_layers"],
+                    hp.get("dim_feedforward"), hp.get("dropout", 0.1),
+                    n_treatment=J, ema_decay=hp.get("ema_decay", 0.99),
+                )
                 hist = _train_loop(None, q_model, loader, hp, device, None, verbose)
 
             tmle = DeepLTMLE.from_models(
@@ -804,8 +880,8 @@ def run_estimation(
                 "ic": ic,
                 "targeting": tdiag,
                 "weights": wdiag,
-                "train_q": {key: hist[key] for key in ("epoch", "loss_Q")},
-                "ema": _ema_diagnostics(q_model, len(loader) * hp["max_epochs"]),
+                "train_q": {key: hist[key] for key in ("epoch", "loss_Q", "solver") if key in hist},
+                "ema": _ema_diagnostics(q_model, len(loader) * hp.get("max_epochs", 0)),
             })
             warnings_out.extend(_job_warnings(results[-1], name, t_idx))
 

@@ -109,3 +109,20 @@ TINY_DEEP_HPARAMS = {
     "max_epochs":    3,
     "batch_size":    128,
 }
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    """Capture (model, loader) of every final prediction pass of
+    run_estimation (one per job), to inspect fitted nuisance models."""
+    import dltmle.function.fit as F
+    seen = []
+    orig = F._predict
+
+    def _p(model, loader, device):
+        out = orig(model, loader, device)
+        seen.append((model, loader))
+        return out
+
+    monkeypatch.setattr(F, "_predict", _p)
+    return seen

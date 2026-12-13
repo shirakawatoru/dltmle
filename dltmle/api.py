@@ -153,7 +153,9 @@ def _run(W, L, A, C, Y, gstars, *, ids, times, eval_times, hparams, seed, estima
          censoring_timing, extra=None):
     # the high-level API initialises the g heads at the marginal log-odds by
     # default (legacy fit() keeps the original initialisation)
-    hparams = {"init_bias": True, **dict(hparams or {})}
+    hparams = dict(hparams or {})
+    if estimator == "dltmle":
+        hparams = {"init_bias": True, **hparams}
     old_threads = torch.get_num_threads()
     if num_threads is not None:
         torch.set_num_threads(int(num_threads))

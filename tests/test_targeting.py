@@ -126,21 +126,6 @@ def test_targeting_hand_computed(gstar_kind):
 # 2. P_n D* after training + targeting (deep and linear, static and stochastic)
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def capture(monkeypatch):
-    """Capture (model, batch outputs) of every final prediction pass."""
-    seen = []
-    orig = F._predict
-
-    def _p(model, loader, device):
-        out = orig(model, loader, device)
-        seen.append((model, loader))
-        return out
-
-    monkeypatch.setattr(F, "_predict", _p)
-    return seen
-
-
 def _eif_from_target_head(model, loader):
     ds = loader.dataset
     W, L, A, C, Y, gstar = (getattr(ds, k) for k in ("W", "L", "A", "C", "Y", "gstar"))
