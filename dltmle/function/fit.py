@@ -473,17 +473,81 @@ def _propensity_diagnostics(p_A, p_C, A, C, Y, J, K, censoring_timing="after_tre
     }
 
 
-def _weight_diagnostics(preds, max_weight):
-    g = torch.cat([p["g"] for p in preds]).double().numpy()[:, -1, 0]   # cumulative at tau
-    nz = g[g > 0]
-    ess = float(g.sum() ** 2 / (g ** 2).sum()) if (g ** 2).sum() > 0 else 0.0
+def _quantiles(x, qs=(0.0, 0.01, 0.05, 0.5)):
+    return {f"q{q:g}": float(np.quantile(x, q)) for q in qs} if x.size else {}
+
+
+def _weight_diagnostics(preds, gstar, max_weight):
+    """Clever-weight and regime-adherence diagnostics of one job.
+
+    ``w[:, t]`` (t = 0..tau-1) is the cumulative weight through A_t and C_t
+    (the weight of Q_t), clipped at ``max_weight``; it is 0 after a regime
+    deviation or censoring.  Each subject's weight is read at the end of its
+    follow-up (first event, first censoring, or the last time point), so
+    carried-forward rows after an event do not inflate the summaries.
+
+    Per time point t, among subjects with no event before t:
+
+    * ``n_entering``: weight through t-1 > 0 (followed the regime and
+      uncensored up to t-1) — the subjects whose data identify Q_t;
+    * ``n_following``: weight through t > 0 (also followed at t, uncensored);
+    * ``p_regime``: quantiles over entering subjects of the probability of
+      receiving the regime treatment, ``sum_a g*(a|H_t) g(a|H_t)``
+      (structural positivity of the intervention, not of the observed
+      treatment);
+    * weight summaries of ``w[:, t]`` (ESS = (sum w)^2 / sum w^2).
+    """
+    cat = lambda k: torch.cat([p[k] for p in preds]).double().numpy()
+    w = cat("g")[:, 1:, 0]                                   # (n, tau)
+    w_prev = cat("g")[:, :-1, 0]                             # weight through t-1
+    Y = masks.ever(cat("Y")[..., 0])
+    C = cat("C")[..., 0]
+    p_A = cat("p_A")
+    gs = gstar.double().numpy() if isinstance(gstar, torch.Tensor) else np.asarray(gstar, float)
+    n, tau = w.shape
+    alive = masks.no_event_before(Y) > 0
+    p_regime = (gs * p_A).sum(-1)
+
+    ended = (Y > 0) | (C > 0)
+    end = np.where(ended.any(axis=1), ended.argmax(axis=1), tau - 1)
+    w_end = w[np.arange(n), end]
+    nz = w_end[w_end > 0]
+
+    def _summ(x):
+        x_nz = x[x > 0]
+        s2 = (x ** 2).sum()
+        return {
+            "n_nonzero": int(x_nz.size),
+            "mean_nonzero": float(x_nz.mean()) if x_nz.size else 0.0,
+            "max": float(x.max()) if x.size else 0.0,
+            "q0.99_nonzero": float(np.quantile(x_nz, 0.99)) if x_nz.size else 0.0,
+            "frac_clipped": float((x_nz >= max_weight).mean()) if x_nz.size else 0.0,
+            "ess": float(x.sum() ** 2 / s2) if s2 > 0 else 0.0,
+        }
+
+    per_time = []
+    for t in range(tau):
+        entering = alive[:, t] & (w_prev[:, t] > 0)
+        following = entering & (w[:, t] > 0)
+        per_time.append({
+            "time_index": t,
+            "n_at_risk": int(alive[:, t].sum()),
+            "n_entering": int(entering.sum()),
+            "n_following": int(following.sum()),
+            "p_regime": _quantiles(p_regime[:, t][entering]),
+            "frac_p_regime_below_0.01": float((p_regime[:, t][entering] < 0.01).mean())
+            if entering.any() else 0.0,
+            "weights": _summ(w[:, t][alive[:, t]]),
+        })
+
+    unidentified = [d["time_index"] for d in per_time
+                    if d["n_entering"] > 0 and d["n_following"] == 0]
     return {
-        "n_nonzero": int(nz.size),
-        "mean": float(g.mean()),
-        "max": float(g.max()) if g.size else 0.0,
-        "q0.99_nonzero": float(np.quantile(nz, 0.99)) if nz.size else 0.0,
-        "frac_clipped": float((g >= max_weight).mean()),
-        "ess": ess,
+        **_summ(w_end),
+        "n_followers": int(nz.size),
+        "max_weight": float(max_weight),
+        "unidentified_time_indices": unidentified,
+        "per_time": per_time,
     }
 
 
@@ -538,17 +602,35 @@ def _job_warnings(job, name, t_idx):
     if np.isfinite(gap) and abs(gap) > 1.0:
         out.append(f"{where}: target and critic Q heads disagree (|P_n g (Q_critic - "
                    f"Q_target)| = {abs(gap):.2f} SE); the Q fit may not have converged")
-    if not tg["converged"]:
+    if wt["unidentified_time_indices"]:
+        t0 = wt["unidentified_time_indices"][0]
+        out.append(f"{where}: no subject at risk follows the regime uncensored at time index "
+                   f"{t0} (of {wt['per_time'][t0]['n_entering']} entering); psi is not "
+                   "identified from the data — estimate and SE set to NaN")
+        return out
+    degenerate = not job["se"] > 1e-10
+    if degenerate:
+        out.append(f"{where}: SE = 0 (no outcome variation among regime followers, e.g. no "
+                   "events or events for everyone); the confidence interval is degenerate")
+    if not tg["converged"] and not degenerate:
         out.append(f"{where}: targeting did not converge ({tg['n_iter']} iterations)")
-    if abs(tg["eps_total"]) > 5:
+    if abs(tg["eps_total"]) > 5 and not degenerate:
         out.append(f"{where}: large fluctuation eps = {tg['eps_total']:.2f} "
                    "(sparse events among regime followers or poor initial Q); "
                    "the estimate / SE may be unreliable")
     if wt["frac_clipped"] > 0.01:
-        out.append(f"{where}: {100 * wt['frac_clipped']:.1f}% of cumulative weights clipped "
-                   "at max_weight (practical positivity violation)")
-    if wt["n_nonzero"] < 20:
-        out.append(f"{where}: only {wt['n_nonzero']} subjects follow the regime with nonzero weight")
+        out.append(f"{where}: {100 * wt['frac_clipped']:.1f}% of regime followers' weights "
+                   "(at the end of follow-up) clipped at max_weight (practical positivity "
+                   "violation)")
+    if wt["n_followers"] < 20:
+        out.append(f"{where}: only {wt['n_followers']} subjects follow the regime with nonzero weight")
+    for d in wt["per_time"]:
+        if d["frac_p_regime_below_0.01"] > 0.01:
+            out.append(f"{where}: at time index {d['time_index']}, "
+                       f"{100 * d['frac_p_regime_below_0.01']:.1f}% of regime-consistent at-risk "
+                       "subjects have P(regime treatment | history) < 0.01 (near-"
+                       "structural positivity violation for this intervention)")
+            break
     return out
 
 
@@ -704,6 +786,11 @@ def run_estimation(
             gap = _critic_target_gap(preds, tdiag["eps_total"])
             tdiag["critic_target_gap"] = gap
             tdiag["critic_target_gap_over_se"] = float(gap / se) if se > 0 else float("nan")
+            wdiag = _weight_diagnostics(preds, dataset.gstar, hp.get("max_weight", 100.0))
+            if wdiag["unidentified_time_indices"]:
+                # no data under the regime at some time point: the number would
+                # come from the Q initialisation alone, with a meaningless SE
+                est, se, ic = float("nan"), float("nan"), np.full(n, np.nan)
 
             if k == 0:
                 propensity = _propensity_from_g(g_model, W, L, A, C, Y, hp, device, J, K,
@@ -716,7 +803,7 @@ def run_estimation(
                 "se": se,
                 "ic": ic,
                 "targeting": tdiag,
-                "weights": _weight_diagnostics(preds, hp.get("max_weight", 100.0)),
+                "weights": wdiag,
                 "train_q": {key: hist[key] for key in ("epoch", "loss_Q")},
                 "ema": _ema_diagnostics(q_model, len(loader) * hp["max_epochs"]),
             })
