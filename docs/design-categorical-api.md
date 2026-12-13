@@ -51,8 +51,8 @@ stremr から渡すデータは `censoring_timing="before_treatment"` を指定�
 | `categorical.py`（新規） | 参照クラス符号化の softmax（`reference_softmax`）、多クラス NLL、`g*` の混合 `mix_logits`、`censoring_timing` の検証 |
 | `g_model.py` | `G_a: Linear(d, J-1)`、`G_c: Linear(d, K-1)`、出力は確率 `p_A (B,T,J)`, `p_C (B,T,K)` |
 | `q_model.py` | `forward(W, L, A) -> (logit_Q, logit_V_cls)`。target ネットワークの全クラス logit `(B,T,J)` を返し、介入での混合は外で行う |
-| `linear.py` | 多項ロジスティック（治療は参照クラスを除いた one-hot）。Q は各クラスの logit を返す |
-| `dltmle.py` | `batch["gstar"]` を使う forward、カテゴリ clever covariate、`from_models()`、targeting 診断の返却 |
+| `linear.py` | 多項ロジスティック（治療は参照クラスを除いた one-hot）。Q は各クラスの logit を返す。g は Newton/IRLS で MLE、Q は時点ダミー付きで fitted-Q iteration（B6 修正） |
+| `dltmle.py` | `batch["gstar"]` を使う forward、カテゴリ clever covariate、`from_models()`、targeting 診断の返却。targeting と IC の Q_t(H,A_obs) は V と同じ target ヘッドから取る（B1 修正） |
 
 - 参照クラス 0 の logit を 0 に固定する多項ロジット。J=2 では `sigmoid(Linear(z))` と同じパラメータ形状・初期化・数値になる。
   二値の損失は従来どおり BCE を使う。結果として、二値の推定値は旧実装と 1e-8 以内で一致する（§7）。
@@ -157,7 +157,7 @@ python -m dltmle version
 
 - `fit` / `fit_linear` / `tune` のシグネチャはそのままで、キーワード引数（`n_treatment`, `n_censoring`, `device`,
   `deterministic`, `verbose`）を足しただけ。`fit()` は従来どおり `RALEstimate` を返し、`diagnostics` 属性を新たに持つ。
-- Golden テスト: `dev-seperateGQ` で出した推定値（deep / linear × a=0/1）と 1e-6 以内で一致する（実測では差は約 1e-8）。
+- Golden テスト: 当初は `dev-seperateGQ` の推定値と 1e-6 以内で一致させていた。B1（deep）と B6（linear）の修正で推定量が意図的に変わったため、修正後の値に固定し直した（回帰テストであり、正しさの保証ではない）。
 - 二値の float 入力と、明示的なカテゴリ（int, J=K=2, `Static(1)` / one-hot `gstar` / dict 指定）が完全に一致すること、
   旧形式の fractional `a` が `Stochastic([1-p, p])` と一致することをテストで確認している。
 - 内部 API の変更: `QModel.forward` が `a` を取らなくなった。`GModel` は確率 `(B,T,J)`, `(B,T,K)` を返す。
