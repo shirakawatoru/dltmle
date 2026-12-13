@@ -4,7 +4,7 @@ import numpy as np
 from scipy.special import expit
 
 from ..utils import solve_one_dimensional_submodel_offset
-from .categorical import mix_logits, mix_prob_np, categorical_nll
+from .categorical import mix_logits, mix_prob_np
 from .g_model import GModel
 from .q_model import QModel
 from . import masks
@@ -15,9 +15,9 @@ class DeepLTMLE(nn.Module):
 
     Composes a :class:`GModel` (propensity) and a :class:`QModel`
     (Q-function) that share no parameters.  Training is handled
-    externally in :mod:`dltmle.function.fit`; this class provides
-    ``forward``, ``loss``, canonical-gradient debiasing, and prediction
-    helpers.
+    externally in :mod:`dltmle.function.fit` (``_g_loss`` / ``_q_loss``);
+    this class provides ``forward``, canonical-gradient debiasing, and
+    prediction helpers.
 
     Batches are dicts with keys ``W, L, A, C, Y, gstar``:
 
@@ -219,43 +219,6 @@ class DeepLTMLE(nn.Module):
         Q_star = torch.where(T0 == 0, Q_star, V_star[:, 0].mean() * torch.ones_like(Q_star))
 
         return Q, Q_star, V, V_star
-
-    # ------------------------------------------------------------------
-    # Loss
-    # ------------------------------------------------------------------
-
-    def loss(self, S_hat: dict, S: dict) -> dict:
-        Q, Q_star, V, V_star = S_hat["Q"], S_hat["Q_star"], S_hat["V"], S_hat["V_star"]
-        p_A, p_C, g, IC = S_hat["p_A"], S_hat["p_C"], S_hat["g"], S_hat["IC"]
-        A, C, Y = S["A"], S["C"], S["Y"]
-
-        bce = nn.BCELoss(reduction="none")
-
-        R   = torch.ones_like(Y)
-        R[:, 1:] = 1 - Y[:, :-1]          # survival
-
-        cens = (C > 0).float()
-        R_C = torch.ones_like(C)
-        R_C[:, 1:] = 1 - torch.cummax(cens, dim=1).values[:, :-1]   # not-yet-censored
-        R_A = R_C if getattr(self.g_model, "censoring_timing", "after_treatment") == "after_treatment" \
-            else R_C * (1 - cens)
-
-        loss_Q     = (R * (1 - cens) * bce(Q[:, 1:],      V[:, 1:])).sum(dim=1).mean()
-        loss_G_a   = (R * R_A * categorical_nll(p_A, A)).sum(dim=1).mean()
-        loss_G_c   = (R * R_C * categorical_nll(p_C, C)).sum(dim=1).mean()
-
-        loss_Q_star = (g[:, 1:] * R * bce(Q_star[:, 1:], V_star[:, 1:])).sum(dim=1).mean()
-
-        return {
-            "G":      self.alpha * loss_G_a + self.beta * loss_G_c,
-            "G_a":    loss_G_a,
-            "G_c":    loss_G_c,
-            "Q":      loss_Q,
-            "GQ":     loss_Q + loss_G_a + loss_G_c,
-            "Q_star": loss_Q_star,
-            "PnIC":   IC.mean(),
-            "PnIC2":  (IC ** 2).mean(),
-        }
 
     # ------------------------------------------------------------------
     # Canonical gradient (post-training debiasing)

@@ -96,3 +96,29 @@ def test_tune_smoke(small_binary):
     cand = {k: [v] for k, v in dict(GOLDEN_HPARAMS, max_epochs=1).items()}
     best = dltmle.tune(0, cand, W, L, A, C, Y, n_trials=1, log_hparams=False)
     assert best["dim_model"] == 16
+
+
+def test_tune_respects_censoring_timing(small_binary, monkeypatch):
+    import dltmle.function.tune as T
+    seen = []
+    orig = T.DeepLTMLE
+
+    def _capture(*a, **k):
+        m = orig(*a, **k)
+        seen.append(m.g_model.censoring_timing)
+        return m
+
+    monkeypatch.setattr(T, "DeepLTMLE", _capture)
+    W, L, A, C, Y = small_binary
+    cand = {k: [v] for k, v in dict(GOLDEN_HPARAMS, max_epochs=1).items()}
+    dltmle.tune(0, cand, W, L, A, C, Y, n_trials=1, log_hparams=False,
+                censoring_timing="before_treatment")
+    assert seen == ["before_treatment"]
+    with pytest.raises(ValueError, match="censoring_timing"):
+        dltmle.tune(0, cand, W, L, A, C, Y, n_trials=1, log_hparams=False,
+                    censoring_timing="sometime")
+
+
+def test_dead_loss_method_removed():
+    from dltmle.model.dltmle import DeepLTMLE
+    assert not hasattr(DeepLTMLE, "loss")
