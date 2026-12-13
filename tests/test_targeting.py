@@ -167,3 +167,16 @@ def test_ema_steps_warning_and_gap_diagnostic():
     # enough steps for the time constant -> no EMA warning
     r2 = dltmle.estimate(W, L, A, C, Y, 1, hparams=dict(hp, ema_decay=0.1), device="cpu")
     assert not any("EMA target" in w for w in r2.diagnostics["warnings"])
+
+
+def test_cpu_runs_are_bitwise_repeatable():
+    W, L, A, C, Y = dltmle.example_dgp(np.random.default_rng(3), n=300, tau=3)
+    hp = dict(FAST_HPARAMS, max_epochs=3)
+    for det in (False, True):
+        a = dltmle.estimate(W, L, A, C, Y, {"a1": 1, "a0": 0}, hparams=hp, seed=5,
+                            device="cpu", deterministic=det)
+        b = dltmle.estimate(W, L, A, C, Y, {"a1": 1, "a0": 0}, hparams=hp, seed=5,
+                            device="cpu", deterministic=det)
+        for k in ("a1", "a0"):
+            assert a.ral(k).est == b.ral(k).est
+            np.testing.assert_array_equal(a.ral(k).ic, b.ral(k).ic)

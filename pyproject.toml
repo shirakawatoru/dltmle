@@ -28,6 +28,7 @@ exclude = ["notebooks"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: repeated-simulation tests, skipped unless --runslow"]
 
 [dependency-groups]
 dev = [
