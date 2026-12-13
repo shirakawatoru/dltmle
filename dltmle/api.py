@@ -124,6 +124,7 @@ def _build_result(out, *, ids, times, names, estimator, seed, deterministic, ci_
             "targeting": job["targeting"],
             "weights": job["weights"],
             "train_q": job["train_q"],
+            "ema": job.get("ema"),
         })
     est_df = pd.DataFrame(rows)
     order = {nm: i for i, nm in enumerate(names)}

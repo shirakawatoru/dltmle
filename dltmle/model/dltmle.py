@@ -125,7 +125,14 @@ class DeepLTMLE(nn.Module):
 
         p_A, p_C = self.g_model(W, L, A)
 
-        logit_Q_raw, logit_V_cls = self.q_model(W, L, A)
+        logit_Q_critic, logit_V_cls = self.q_model(W, L, A)
+        # Q_t(H_t, A_t) is evaluated with the *same* function as V_t (the
+        # target head ``logit_V_cls``), so that targeting solves
+        # P_n D*(Q, g) = 0 for the Q that defines psi = mean V*_0.  The
+        # critic output is kept only as a diagnostic: during training the
+        # EMA target lags the critic, and using the critic here left the
+        # residual P_n sum_t g_t (Q^critic_t - Q^target_t) as first-order bias.
+        logit_Q_raw = logit_V_cls.gather(-1, A.long())
 
         # eps correction  (shape: 1, tau, 1)
         eps = self.eps.view(1, tau, 1)
@@ -162,6 +169,7 @@ class DeepLTMLE(nn.Module):
             "p_A": p_A, "p_C": p_C,
             "g": g, "IC": IC, "IC_tail": IC_tail,
             "logit_Q_raw": logit_Q_raw, "logit_V_cls": logit_V_cls,
+            "logit_Q_critic": logit_Q_critic,
         }
 
     def clever_weights(self, p_A, p_C, A, C, gstar):

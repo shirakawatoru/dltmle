@@ -7,6 +7,7 @@ from torch.optim import Adam
 from torch.utils.data import Dataset, DataLoader
 
 import numpy as np
+from scipy.special import expit
 from tqdm import tqdm
 
 from ..model.dltmle import DeepLTMLE
@@ -486,10 +487,57 @@ def _weight_diagnostics(preds, max_weight):
     }
 
 
+EMA_STEPS_FACTOR = 5   # warn if total Q steps < EMA_STEPS_FACTOR / (1 - ema_decay)
+
+
+def _ema_diagnostics(q_model, n_steps):
+    """EMA time constant of the Q target network vs the number of Q steps.
+
+    The target head (which defines Q, V and psi) is an exponential moving
+    average of the critic with time constant ``1 / (1 - ema_decay)`` steps;
+    after ``n_steps`` the weight left on the random initial critic is
+    ``ema_decay ** n_steps`` and the target lags the critic by about one
+    time constant."""
+    decay = getattr(q_model, "ema_decay", None)
+    if decay is None:
+        return None
+    tc = 1.0 / (1.0 - decay) if decay < 1 else float("inf")
+    return {"ema_decay": float(decay), "time_constant_steps": tc, "q_steps": int(n_steps),
+            "steps_over_time_constant": float(n_steps / tc),
+            "init_weight_left": float(decay ** n_steps)}
+
+
+def _critic_target_gap(preds, eps):
+    """``P_n sum_t g_t (Q^critic_t - Q^target_t)(H_t, A_t)`` on the targeted
+    (eps-shifted) logit scale over at-risk rows.  Not a bias term any more
+    (Q is evaluated with the target head), but a large value means the
+    target network has not caught up with the critic, i.e. the Q fit has
+    not converged."""
+    if "logit_Q_critic" not in preds[0]:
+        return float("nan")
+    cat = lambda k: torch.cat([p[k] for p in preds]).double().numpy()
+    lqc = cat("logit_Q_critic")[..., 0]
+    lqt = cat("logit_Q_raw")[..., 0]
+    g = cat("g")[:, 1:, 0]
+    r = masks.no_event_before(masks.ever(cat("Y")[..., 0]))
+    d = r * g * (expit(lqc + eps) - expit(lqt + eps))
+    return float(d.sum(axis=1).mean())
+
+
 def _job_warnings(job, name, t_idx):
     out = []
     tg, wt = job["targeting"], job["weights"]
     where = f"intervention {name!r}, time index {t_idx}"
+    ema = job.get("ema")
+    if ema is not None and ema["q_steps"] < EMA_STEPS_FACTOR * ema["time_constant_steps"]:
+        out.append(f"{where}: only {ema['q_steps']} Q training steps for an EMA target with "
+                   f"time constant {ema['time_constant_steps']:.0f} steps (ema_decay="
+                   f"{ema['ema_decay']}); the target network may not have converged — "
+                   "increase max_epochs or lower ema_decay")
+    gap = tg.get("critic_target_gap_over_se", float("nan"))
+    if np.isfinite(gap) and abs(gap) > 1.0:
+        out.append(f"{where}: target and critic Q heads disagree (|P_n g (Q_critic - "
+                   f"Q_target)| = {abs(gap):.2f} SE); the Q fit may not have converged")
     if not tg["converged"]:
         out.append(f"{where}: targeting did not converge ({tg['n_iter']} iterations)")
     if abs(tg["eps_total"]) > 5:
@@ -653,6 +701,9 @@ def run_estimation(
             est, se, ic = tmle.get_estimates_from_prediction(preds, verbose=verbose)
             tdiag["pnic"] = float(ic.mean())
             tdiag["pnic_over_se"] = float(abs(ic.mean()) / se) if se > 0 else 0.0
+            gap = _critic_target_gap(preds, tdiag["eps_total"])
+            tdiag["critic_target_gap"] = gap
+            tdiag["critic_target_gap_over_se"] = float(gap / se) if se > 0 else float("nan")
 
             if k == 0:
                 propensity = _propensity_from_g(g_model, W, L, A, C, Y, hp, device, J, K,
@@ -667,6 +718,7 @@ def run_estimation(
                 "targeting": tdiag,
                 "weights": _weight_diagnostics(preds, hp.get("max_weight", 100.0)),
                 "train_q": {key: hist[key] for key in ("epoch", "loss_Q")},
+                "ema": _ema_diagnostics(q_model, len(loader) * hp["max_epochs"]),
             })
             warnings_out.extend(_job_warnings(results[-1], name, t_idx))
 
@@ -707,7 +759,7 @@ def _legacy_fit(estimator, rng_seed, hparams, W, L, A, C, Y, a,
     res.diagnostics = {
         "targeting": job["targeting"], "weights": job["weights"],
         "propensity": out["propensity"], "train_g": out["train_g"],
-        "train_q": job["train_q"],
+        "train_q": job["train_q"], "ema": job.get("ema"),
     }
     return res
 

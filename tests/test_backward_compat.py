@@ -1,10 +1,14 @@
 """Backward compatibility of the binary (J=2, K=2) special case.
 
-Golden values were produced by the ``dev-seperateGQ`` implementation
-(commit 9675d21, CPU) on the same data / seed / hparams.  Point estimates
-must match to numerical precision.  SEs differ slightly by design: the
-influence curve is now centred at the full-sample estimate instead of the
-per-batch mean (bug fix), so SEs are compared with a 2% relative tolerance.
+Golden values were originally produced by the ``dev-seperateGQ``
+implementation (commit 9675d21, CPU).  They are *regression* values, not
+correctness checks (n=400 and 5 epochs give meaningless estimates).  They
+were re-pinned after intentional estimator fixes:
+
+* deep: B1 — Q_t(H, A_obs) in targeting / IC is evaluated with the EMA
+  target head (the function that defines V and psi) instead of the critic.
+
+Point estimates must match to numerical precision; SEs to 2% (relative).
 """
 import numpy as np
 import pytest
@@ -17,11 +21,11 @@ GOLDEN_HPARAMS = {"dim_model": 16, "num_layers": 1, "nhead": 2, "dropout": 0.0,
                   "max_epochs": 5, "batch_size": 64}
 GOLDEN_LINEAR_HPARAMS = {"learning_rate": 1e-2, "alpha": 1.0, "beta": 1.0,
                          "max_epochs": 20, "batch_size": 64}
-# (estimator, a) -> (est, se) from dev-seperateGQ @ 9675d21
+# (estimator, a) -> (est, se); see the module docstring for provenance
 GOLDEN = {
-    ("deep", 1.0):   (0.009726051241159439, 0.035859037190675735),
+    ("deep", 1.0):   (0.006781673913355917, 0.035860629936730004),
     ("linear", 1.0): (0.00808076560497284, 0.032033417373895645),
-    ("deep", 0.0):   (0.09775371849536896, 0.299314022064209),
+    ("deep", 0.0):   (0.07492612282745541, 0.29914753356803325),
     ("linear", 0.0): (0.03934136778116226, 0.30487897992134094),
 }
 
